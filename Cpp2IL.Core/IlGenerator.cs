@@ -187,11 +187,7 @@ public static class IlGenerator
         var body = new CilMethodBody()
         {
             InitializeLocals = true, // Without this ILSpy does: CompilerServices.Unsafe.SkipInit(out object obj);
-            ComputeMaxStackOnBuild = false, // There's stack imbalance somewhere, but this works for now
-            // MaxStack 留 0 会让 CLR 把整个方法判成非法 IL（实测 Assembly-CSharp 有 16,157 个方法因此
-            // JIT 抛 InvalidProgramException，Unity 里表现为 SkeletonDataAsset..ctor 之类直接崩）。
-            // ECMA-335 允许多声明，先给保守上界；末尾再尝试精确计算。
-            MaxStack = MaxStackFallback
+            ComputeMaxStackOnBuild = false // There's stack imbalance somewhere, but this works for now
         };
 
         definition.CilMethodBody = body;
@@ -381,23 +377,7 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning));
             instructions.Add(CilOpCodes.Call, writeLine);
         }
-
-        // 指令全部发射完毕，回头把 MaxStack 定下来。精确算不出来（栈不平衡，见上面
-        // ComputeMaxStackOnBuild 的注释）就保留保守上界——多声明合法，少声明才是非法 IL。
-        // ponytail: 上界 64 的假设是单个方法求值栈不超过 64 槽；ISIL 里最宽的一次 Call 见过 18 个实参，
-        // 留有余量。若将来出现更深的方法被 JIT 拒，把 Fallback 提到 128 或改成逐指令求值栈模拟。
-        try
-        {
-            body.ComputeMaxStack();
-        }
-        catch (Exception)
-        {
-            body.MaxStack = MaxStackFallback;
-        }
     }
-
-    // MaxStack 的保守上界（见 GenerateIl 末尾）
-    private const int MaxStackFallback = 64;
 
     // Limit so we don't run into the 16mb limit (see AsmResolver issue #775)
     private static string Diagnostic(string message) 
