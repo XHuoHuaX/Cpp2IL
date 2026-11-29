@@ -508,8 +508,8 @@ public static class GenericInstanceFieldLayout
 
         System.Console.WriteLine($"[LayoutCheck] ok={ok} miss={miss} skipped={skipped} wrong={wrongField}");
 
-        foreach (var (reason, count) in reasons.OrderByDescending(pair => pair.Value))
-            System.Console.WriteLine($"[LayoutCheck-reason] {count}\t{reason}");
+        foreach (var pair in reasons.OrderByDescending(pair => pair.Value))
+            System.Console.WriteLine($"[LayoutCheck-reason] {pair.Value}\t{pair.Key}");
 
         foreach (var failure in wrongFailures)
             System.Console.WriteLine($"[LayoutCheck-wrong] {failure}");

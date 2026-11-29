@@ -361,7 +361,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         if (signature == null)
             return true;
 
-        var localTypes = module.GetAllTypes().ToHashSet();
+        var localTypes = new HashSet<TypeDefinition>(module.GetAllTypes());
 
         foreach (var referenced in ReferencedTypeDefinitions(signature.ReturnType)
                      .Concat(signature.ParameterTypes.SelectMany(ReferencedTypeDefinitions))
@@ -473,7 +473,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
     // Used to obtain exact ground truth for a handful of failing methods without a full 450MB ISIL dump.
     private static readonly string[] IsilDumpFilter =
         (Environment.GetEnvironmentVariable("CPP2IL_DUMP_ISIL_FOR") ?? "")
-        .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        .Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries).Select(part => part.Trim()).ToArray();
     private readonly ConcurrentBag<string> _isilDump = new();
     private int _isilDumped;
 

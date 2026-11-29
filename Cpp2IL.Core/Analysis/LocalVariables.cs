@@ -345,7 +345,7 @@ public static class LocalVariables
             if (instruction.Operands[2] is not Immediate offsetOperand)
                 continue;
 
-            if (!baseType.FullName.Contains(filter, System.StringComparison.Ordinal))
+            if (baseType.FullName.IndexOf(filter, System.StringComparison.Ordinal) < 0)
                 continue;
 
             var offset = (int)offsetOperand.Value;
