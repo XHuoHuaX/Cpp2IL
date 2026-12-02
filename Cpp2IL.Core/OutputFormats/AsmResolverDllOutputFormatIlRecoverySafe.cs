@@ -437,6 +437,17 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
     private readonly ConcurrentBag<string> _issues = new(); // "reason\tassembly\tmethod\tdetail"
     private readonly ConcurrentBag<string> _issueCounts = new(); // "count\treason\tassembly\tmethod\tdetail"
     private int _clean, _placeholder, _exception, _skipped;
+    // Bodies that passed FindIssue but cannot be loaded by the runtime. Counted separately from the
+    // placeholder bucket because the cause is different: the ISIL was recovered, the emitted IL is malformed.
+    private readonly ConcurrentBag<string> _invalid = new(); // "assembly\tmethod\tcauses\tmaxDepth"
+    private readonly ConcurrentDictionary<string, int> _invalidCauses = new();
+    private int _invalidDemoted;
+
+    private static readonly bool SetMaxStackFromWalk =
+        Environment.GetEnvironmentVariable("CPP2IL_SET_MAXSTACK") == "1";
+
+    private static readonly bool IlValidityDisabled =
+        !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CPP2IL_NO_IL_VALIDITY"));
 
     // ---- address diagnostics: is a "Unmanaged memory load: [ADDR]" address a real metadata-usage slot? ----
     private static readonly Regex BracketHex = new(@"\[([0-9A-Fa-f]+)\]", RegexOptions.Compiled);
@@ -531,6 +542,35 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             {
                 Interlocked.Increment(ref slot[0]);
                 Interlocked.Increment(ref _clean);
+
+                // Static validity gate. "Recovered" has to mean the runtime will load it, so a body that
+                // fails the checks is downgraded here instead of being counted as clean. The body is still
+                // analysed above, so the issue pipelines keep seeing the real IR.
+                if (!IlValidityDisabled)
+                {
+                    var validity = IlValidity.Inspect(body, methodDefinition);
+
+                    // The body survived the checks, so the depth walk can now be trusted to state a
+                    // MaxStack. Without this the header keeps MaxStack = 0, which is itself invalid IL and is
+                    // the single largest remaining cause of rejected bodies.
+                    if (validity.Causes.Count == 0 && SetMaxStackFromWalk && validity.MaxDepth > 0)
+                        body.MaxStack = (ushort)Math.Max(8, validity.MaxDepth);
+
+                    if (validity.Causes.Count > 0)
+                    {
+                        Interlocked.Decrement(ref _clean);
+                        Interlocked.Increment(ref slot[3]);
+                        Interlocked.Increment(ref _invalidDemoted);
+
+                        foreach (var cause in validity.Causes)
+                            _invalidCauses.AddOrUpdate(cause, 1, (_, seen) => seen + 1);
+
+                        _invalid.Add($"{assemblyName}\t{methodContext.FullName}\t{string.Join("+", validity.Causes)}\t{validity.MaxDepth}");
+
+                        FillMethodBodyWithStub(methodDefinition);
+                        return;
+                    }
+                }
 
                 // In single-method debug mode the whole point is to look at this method, so dump it
                 // even when it came out clean - a clean body can still be wrong (e.g. a mistyped
@@ -1033,7 +1073,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         var issues = _issues.Count;
         Logger.InfoNewline(
             $"[IlRecoverySafe] game methods: clean={_clean}, placeholder={stubPlaceholder}, exception={_exception} " +
-            $"(issues={issues}); engine/skipped={_skipped}; TotalCounted={TotalMethodCount}, Successful={SuccessfulMethodCount}",
+            $"(issues={issues}); invalid_demoted={_invalidDemoted}; engine/skipped={_skipped}; TotalCounted={TotalMethodCount}, Successful={SuccessfulMethodCount}",
             "IlRecoverySafe");
 
         var root = Environment.CurrentDirectory;
@@ -1058,6 +1098,17 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             Logger.InfoNewline($"[IlRecoverySafe] summary: {summary}", "IlRecoverySafe");
             Logger.InfoNewline($"[IlRecoverySafe] issues : {issuesPath}", "IlRecoverySafe");
             Logger.InfoNewline($"[IlRecoverySafe] counts : {countsPath}", "IlRecoverySafe");
+
+            if (_invalid.Count > 0)
+            {
+                var invalidPath = Path.Combine(root, "dll_il_recovery_safe.invalid.tsv");
+                File.WriteAllLines(invalidPath, new[] { "assembly\tmethod\tcauses\tmaxDepth" }
+                    .Concat(_invalid.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)));
+                Logger.InfoNewline($"[IlRecoverySafe] invalid ({_invalid.Count}): {invalidPath}", "IlRecoverySafe");
+
+                foreach (var pair in _invalidCauses.OrderByDescending(kv => kv.Value))
+                    Logger.InfoNewline($"[IlRecoverySafe]   cause {pair.Key} = {pair.Value}", "IlRecoverySafe");
+            }
 
             if (_stackUnderflow.Count > 0)
             {
