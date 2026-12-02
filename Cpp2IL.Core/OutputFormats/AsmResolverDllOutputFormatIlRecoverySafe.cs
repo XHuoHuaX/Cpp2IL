@@ -561,14 +561,18 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                         Logger.InfoNewline($"[maxstack] {methodContext.FullName} depth={validity.MaxDepth} unmodelled={validity.Unmodelled} causes={string.Join(",", validity.Causes)}", "IlRecoverySafe");
 
                     if (validity.Causes.Count == 0 && SetMaxStackFromWalk && validity.LinearMaxDepth > 0)
-                        body.MaxStack = (ushort)Math.Max(8, validity.LinearMaxDepth + 2);
+                        // A generous MaxStack is legal (ECMA-335 rejects only one that is too small), and the linear walk
+                    // cannot see the depth a block inherited from the branch that entered it. Sizing generously is
+                    // therefore both safe and more accurate than the walk: an under-estimate is what makes a body
+                    // unloadable, an over-estimate costs nothing.
+                    body.MaxStack = (ushort)Math.Min(1024, Math.Max(64, validity.LinearMaxDepth + 8));
 
                     if (validity.Causes.Count > 0)
                     {
                         Interlocked.Decrement(ref _clean);
                         Interlocked.Increment(ref slot[3]);
                         Interlocked.Increment(ref _invalidDemoted);
-                        _methods.Add($"{assemblyName}\t{methodContext.FullName}\tinvalid-demoted");
+                        _methods.Add($"{assemblyName}\t0x{methodDefinition.MetadataToken.ToUInt32():X8}\t{methodContext.FullName}\tinvalid-demoted");
 
                         foreach (var cause in validity.Causes)
                             _invalidCauses.AddOrUpdate(cause, 1, (_, seen) => seen + 1);
@@ -587,7 +591,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                     MaybeDumpIsil(methodContext, "(clean method)");
 
 
-                _methods.Add($"{assemblyName}\t{methodContext.FullName}\tclean");
+                _methods.Add($"{assemblyName}\t0x{methodDefinition.MetadataToken.ToUInt32():X8}\t{methodContext.FullName}\tclean");
                 return;
             }
 
@@ -608,7 +612,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                 SuccessfulMethodCount--;
                 FillMethodBodyWithStub(methodDefinition);
                 Interlocked.Increment(ref _placeholder);
-            _methods.Add($"{assemblyName}\t{methodContext.FullName}\tplaceholder");
+            _methods.Add($"{assemblyName}\t0x{methodDefinition.MetadataToken.ToUInt32():X8}\t{methodContext.FullName}\tplaceholder");
                 AnalyzePlaceholderAddress(methodContext, detail);
                 AnalyzeMethodNotFound(methodContext, detail);
                 AnalyzeUntypedBase(methodContext, detail);
@@ -1112,7 +1116,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
 
             // Per-method buckets, so a JIT scan can be joined exactly instead of estimated from aggregates.
             var methodsPath = Path.Combine(root, "dll_il_recovery_safe.methods.tsv");
-            File.WriteAllLines(methodsPath, new[] { "assembly\tmethod\tbucket" }
+            File.WriteAllLines(methodsPath, new[] { "assembly\ttoken\tmethod\tbucket" }
                 .Concat(_methods.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)));
             Logger.InfoNewline($"[IlRecoverySafe] methods: {methodsPath} ({_methods.Count})", "IlRecoverySafe");
 
