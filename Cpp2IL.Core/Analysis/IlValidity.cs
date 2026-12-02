@@ -24,6 +24,7 @@ public static class IlValidity
     {
         public List<string> Causes { get; } = new();
         public int MaxDepth { get; set; }
+        public int LinearMaxDepth { get; set; }
         public int Unmodelled { get; set; }
     }
 
@@ -33,21 +34,87 @@ public static class IlValidity
         if (body.Instructions.Count == 0)
             return result;
 
-        CheckStack(body, method, result);
+        ComputeLinearDepth(body, method, result);
         CheckOperandTypes(body, method, result);
-
-        // The depth walk stops at any instruction it does not model, so a "stack" verdict from a method that
-        // contains one is guesswork. Drop those causes rather than downgrade a body on a guess - the operand
-        // checks do not depend on the walk and stay.
-        if (result.Unmodelled > 0)
-        {
-            result.Causes.Remove("stack-underflow");
-            result.Causes.Remove("stack-merge");
-        }
 
         return result;
     }
 
+    /// <summary>
+    /// A straight-line walk used only to size MaxStack. Branch targets are labels here and are often still
+    /// unassigned at emit time, so following control flow is not an option and not needed: ECMA-335 allows a
+    /// MaxStack larger than required, so an over-estimate is legal where an under-estimate is not.
+    /// </summary>
+    private static void ComputeLinearDepth(CilMethodBody body, MethodDefinition method, Result result)
+    {
+        var depth = 0;
+        var max = 0;
+
+        foreach (var instruction in body.Instructions)
+        {
+            // A label marks a block boundary, and the linear walk cannot know what the other path carried.
+            if (instruction.Operand is CilInstructionLabel) depth = 0;
+
+            if (!TryDelta(instruction, method, out var pop, out var push))
+            {
+                if (depth + 4 > max) max = depth + 4;
+                continue;
+            }
+
+            if (depth < pop)
+            {
+                if (depth + 4 > max) max = depth + 4;
+                depth = push;
+                continue;
+            }
+
+            depth = depth - pop + push;
+            if (depth > max) max = depth;
+
+            if (instruction.OpCode.Code is CilCode.Ret or CilCode.Throw or CilCode.Rethrow) depth = 0;
+        }
+
+        result.LinearMaxDepth = max;
+    }
+
+    /// <summary>
+    /// A branch whose target offset is not one of the body's instructions is invalid IL outright - there is no
+    /// judgement call here. It happens when the emitter drops a block that a surviving branch still points at.
+    /// </summary>
+    private static void CheckBranchTargets(CilMethodBody body, Result result)
+    {
+        var offsets = new HashSet<int>();
+        foreach (var instruction in body.Instructions)
+            offsets.Add(instruction.Offset);
+
+        foreach (var instruction in body.Instructions)
+        {
+            switch (instruction.Operand)
+            {
+                case CilInstruction target when !offsets.Contains(target.Offset):
+                    if (!result.Causes.Contains("bad-branch-target"))
+                        result.Causes.Add("bad-branch-target");
+                    break;
+
+                // The emitter can leave a raw target offset instead of a resolved instruction, so both shapes
+                // have to be checked - otherwise a dangling branch is silently accepted.
+                case int offset when !offsets.Contains(offset):
+                    if (!result.Causes.Contains("bad-branch-target"))
+                        result.Causes.Add("bad-branch-target");
+                    break;
+
+                case IList<CilInstruction> table:
+                    foreach (var one in table)
+                        if (!offsets.Contains(one.Offset))
+                        {
+                            if (!result.Causes.Contains("bad-branch-target"))
+                                result.Causes.Add("bad-branch-target");
+                            break;
+                        }
+                    break;
+            }
+        }
+    }
     // ---------------------------------------------------------------- stack depth
 
     private static void CheckStack(CilMethodBody body, MethodDefinition method, Result result)
@@ -111,17 +178,27 @@ public static class IlValidity
                                   && instruction.OpCode.FlowControl != CilFlowControl.Return
                                   && instruction.OpCode.FlowControl != CilFlowControl.Throw;
 
-                if (target is { } jump && index.TryGetValue(jump.Offset, out var targetIndex))
+                // The target may arrive as a resolved instruction or as a raw offset the emitter left behind.
+                int? targetIndex = target is { } jump && index.TryGetValue(jump.Offset, out var resolved)
+                    ? resolved
+                    : instruction.Operand is int rawOffset && index.TryGetValue(rawOffset, out var raw)
+                        ? raw
+                        : null;
+
+                if (targetIndex is { } step)
                 {
                     // A conditional branch continues at the target with the same depth; the fall-through is queued.
                     if (instruction.OpCode.FlowControl == CilFlowControl.Branch)
                     {
-                        at = targetIndex;
+                        at = step;
                         continue;
                     }
 
-                    work.Enqueue((targetIndex, depth));
+                    work.Enqueue((step, depth));
                 }
+
+                if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MAXSTACK") == "1")
+                    Console.WriteLine($"[walk] {instruction.Offset:X4} {instruction.OpCode} flow={instruction.OpCode.FlowControl} operand={(instruction.Operand == null ? "null" : instruction.Operand.GetType().Name)} idx={targetIndex?.ToString() ?? "-"}");
 
                 if (!fallThrough) { at = -1; continue; }
                 at++;

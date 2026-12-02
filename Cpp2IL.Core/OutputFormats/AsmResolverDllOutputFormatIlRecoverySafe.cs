@@ -553,8 +553,11 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                     // The body survived the checks, so the depth walk can now be trusted to state a
                     // MaxStack. Without this the header keeps MaxStack = 0, which is itself invalid IL and is
                     // the single largest remaining cause of rejected bodies.
-                    if (validity.Causes.Count == 0 && SetMaxStackFromWalk && validity.MaxDepth > 0)
-                        body.MaxStack = (ushort)Math.Max(8, validity.MaxDepth);
+                    if (Environment.GetEnvironmentVariable("CPP2IL_TRACE_MAXSTACK") == "1" && OnlyMethodFilter != null)
+                        Logger.InfoNewline($"[maxstack] {methodContext.FullName} depth={validity.MaxDepth} unmodelled={validity.Unmodelled} causes={string.Join(",", validity.Causes)}", "IlRecoverySafe");
+
+                    if (validity.Causes.Count == 0 && SetMaxStackFromWalk && validity.LinearMaxDepth > 0)
+                        body.MaxStack = (ushort)Math.Max(8, validity.LinearMaxDepth + 2);
 
                     if (validity.Causes.Count > 0)
                     {
