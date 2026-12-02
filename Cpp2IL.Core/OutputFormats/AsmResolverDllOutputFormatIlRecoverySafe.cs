@@ -439,6 +439,10 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
     private int _clean, _placeholder, _exception, _skipped;
     // Bodies that passed FindIssue but cannot be loaded by the runtime. Counted separately from the
     // placeholder bucket because the cause is different: the ISIL was recovered, the emitted IL is malformed.
+    // Every method this format produced, with the bucket it landed in. The metric has to join against a
+    // per-method list: with only the aggregate counters, uncounted methods inflate the numerator.
+    private readonly ConcurrentBag<string> _methods = new(); // "assembly\tmethod\tbucket"
+
     private readonly ConcurrentBag<string> _invalid = new(); // "assembly\tmethod\tcauses\tmaxDepth"
     private readonly ConcurrentDictionary<string, int> _invalidCauses = new();
     private int _invalidDemoted;
@@ -564,6 +568,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                         Interlocked.Decrement(ref _clean);
                         Interlocked.Increment(ref slot[3]);
                         Interlocked.Increment(ref _invalidDemoted);
+                        _methods.Add($"{assemblyName}\t{methodContext.FullName}\tinvalid-demoted");
 
                         foreach (var cause in validity.Causes)
                             _invalidCauses.AddOrUpdate(cause, 1, (_, seen) => seen + 1);
@@ -581,6 +586,8 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                 if (OnlyMethodFilter != null)
                     MaybeDumpIsil(methodContext, "(clean method)");
 
+
+                _methods.Add($"{assemblyName}\t{methodContext.FullName}\tclean");
                 return;
             }
 
@@ -601,6 +608,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                 SuccessfulMethodCount--;
                 FillMethodBodyWithStub(methodDefinition);
                 Interlocked.Increment(ref _placeholder);
+            _methods.Add($"{assemblyName}\t{methodContext.FullName}\tplaceholder");
                 AnalyzePlaceholderAddress(methodContext, detail);
                 AnalyzeMethodNotFound(methodContext, detail);
                 AnalyzeUntypedBase(methodContext, detail);
@@ -1101,6 +1109,12 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             Logger.InfoNewline($"[IlRecoverySafe] summary: {summary}", "IlRecoverySafe");
             Logger.InfoNewline($"[IlRecoverySafe] issues : {issuesPath}", "IlRecoverySafe");
             Logger.InfoNewline($"[IlRecoverySafe] counts : {countsPath}", "IlRecoverySafe");
+
+            // Per-method buckets, so a JIT scan can be joined exactly instead of estimated from aggregates.
+            var methodsPath = Path.Combine(root, "dll_il_recovery_safe.methods.tsv");
+            File.WriteAllLines(methodsPath, new[] { "assembly\tmethod\tbucket" }
+                .Concat(_methods.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)));
+            Logger.InfoNewline($"[IlRecoverySafe] methods: {methodsPath} ({_methods.Count})", "IlRecoverySafe");
 
             if (_invalid.Count > 0)
             {
