@@ -512,6 +512,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             && !methodContext.FullName.Contains(OnlyMethodFilter, StringComparison.Ordinal))
         {
             FillMethodBodyWithStub(methodDefinition);
+            MarkStubInitLocals(methodDefinition);
             return;
         }
 
@@ -532,6 +533,13 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                 return;
             }
 
+
+            // ECMA-335 requires the initlocals flag whenever a body declares locals, and ILVerify reports every
+            // body without it. IlGenerator asks for it at creation, but bodies produced on other paths - including
+            // the engine assemblies skipped just below - arrive with it cleared, so it is set here for all of them.
+            if (body.LocalVariables.Count > 0)
+                body.InitializeLocals = true;
+
             // Engine/BCL assemblies are deliberately stubbed by the base class; don't count them as IR gaps.
             if (IsSkippedAssembly(methodDefinition))
             {
@@ -539,6 +547,8 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                 Interlocked.Increment(ref _skipped);
                 return;
             }
+
+                body.InitializeLocals = true;
 
             var (reason, detail) = FindIssue(body, out var issueCount);
 
@@ -580,6 +590,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                         _invalid.Add($"{assemblyName}\t{methodContext.FullName}\t{string.Join("+", validity.Causes)}\t{validity.MaxDepth}");
 
                         FillMethodBodyWithStub(methodDefinition);
+            MarkStubInitLocals(methodDefinition);
                         return;
                     }
                 }
@@ -611,6 +622,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                 // carry fake values. Replace the whole body with a minimal implementation.
                 SuccessfulMethodCount--;
                 FillMethodBodyWithStub(methodDefinition);
+            MarkStubInitLocals(methodDefinition);
                 Interlocked.Increment(ref _placeholder);
             _methods.Add($"{assemblyName}\t0x{methodDefinition.MetadataToken.ToUInt32():X8}\t{methodContext.FullName}\tplaceholder");
                 AnalyzePlaceholderAddress(methodContext, detail);
@@ -1008,6 +1020,16 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
     ///    preceding ldstr holds the reason (e.g. "Unmanaged memory load: [v1 @ X0+128]").
     ///  - "exception":   the base class replaced the body with ldstr detail; newobj Exception; throw.
     /// </summary>
+    /// <summary>
+    /// The stub bodies are created by the base class with the initlocals flag cleared, which ILVerify reports for
+    /// every stub that happens to declare a local. One line here keeps that class of report at zero.
+    /// </summary>
+    private static void MarkStubInitLocals(MethodDefinition method)
+    {
+        if (method.CilMethodBody is { } body && body.LocalVariables.Count > 0)
+            body.InitializeLocals = true;
+    }
+
     private static (string? Reason, string Detail) FindIssue(CilMethodBody body)
         => FindIssue(body, out _);
 
