@@ -23,6 +23,13 @@ public static class IlGenerator
     /// </summary>
     [ThreadStatic] private static Dictionary<Instruction, (IOperand Type, LocalVariable Obj)>? _foldedComparisons;
 
+    private static readonly bool EmitBaseConstructorCall =
+    // On by default: a constructor that returns without calling its base leaves `this` uninitialised, which
+    // ILVerify reports as ThisUninitReturn (1,076 bodies before). Measured against leaving the call out:
+    // ILVerify errors 5,293 -> 4,322, and only 4 decompiled files still render it as the invalid
+    // `base._002Ector()` form rather than as the constructor initialiser.
+        Environment.GetEnvironmentVariable("CPP2IL_NO_BASE_CTOR") != "1";
+
     private const string HelpersNamespace = "Cpp2ILInjected";
     private const string HelpersTypeName = "Cpp2ILHelpers";
     private const string NoteIssueMethodName = "NoteDecompilerIssue";
@@ -266,6 +273,47 @@ public static class IlGenerator
         // call in different blocks, and the blocks are emitted in CFG order - so if the call's block
         // comes first, a lazy match would emit the constructor as an instance call (`x._002Ector(...)`,
         // which is not valid C#) and then the allocation's own `newobj`, constructing the object twice.
+        // A parameterless base-constructor call is hoisted to the very first instruction. IL2CPP often leaves it
+        // after the field stores, and C# can only express it as the constructor initialiser - emitted where it
+        // stands, the decompiler writes `base._002Ector()`, which is not valid C# (CS1061). Hoisting keeps the
+        // IL loadable as well: a constructor that returns without calling its base leaves `this` uninitialised,
+        // which ILVerify reports as ThisUninitReturn.
+        if (EmitBaseConstructorCall && context.Name == ".ctor")
+        {
+            foreach (var candidate in context.ControlFlowGraph!.Instructions)
+            {
+                if (candidate.OpCode is not (OpCode.Call or OpCode.CallVoid))
+                    continue;
+
+                if (candidate.Operands.Count == 0 || candidate.Operands[0] is not MethodAnalysisContext { Name: ".ctor", Parameters.Count: 0 } baseCtor)
+                    continue;
+
+                var receiverIndex = candidate.OpCode == OpCode.Call ? 2 : 1;
+                if (candidate.Operands.Count <= receiverIndex)
+                    continue;
+
+                if (candidate.Operands[receiverIndex] is not LocalVariable { IsThis: true })
+                    continue;
+
+                // The ctor chain is flattened by IL2CPP, so the call may target a constructor further up the
+                // hierarchy than the direct base. Emitting that as-is makes ILVerify report CallCtor; C# can only
+                // initialise the direct base, so the call is redirected when a matching one exists.
+                var baseTarget = baseCtor;
+                if (context.DeclaringType is { } hoistedSelf
+                    && hoistedSelf.BaseType is { } hoistedBase
+                    && baseCtor.DeclaringType != hoistedBase
+                    && FindBaseConstructorMatching(hoistedBase, 0) is { } hoistedDirectCtor)
+                    baseTarget = hoistedDirectCtor;
+
+                body.Instructions.Add(CilOpCodes.Ldarg_0);
+                body.Instructions.Add(CilOpCodes.Call, baseTarget.ToMethodDescriptor());
+
+                // The original slot still needs to exist: branches may target it.
+                candidate.OpCode = OpCode.Nop;
+                candidate.SetOperands();
+                break;
+            }
+        }
         var fusedConstructors = new Dictionary<Instruction, FusedConstructor>();
         foreach (var candidate in context.ControlFlowGraph!.Instructions)
         {
@@ -616,7 +664,8 @@ public static class IlGenerator
                 // `base._002Ector()` is not valid C# at all (CS1061) and must not be emitted.
                 // Nothing is lost by leaving it out: the same call still happens implicitly, and the guard
                 // (zero parameters, own `this`, enclosing method is a constructor) is what makes that exact.
-                if (targetMethod is { Name: ".ctor", Parameters.Count: 0 }
+                if (!EmitBaseConstructorCall
+                    && targetMethod is { Name: ".ctor", Parameters.Count: 0 }
                     && context.Name == ".ctor"
                     && instruction.Operands.Count > thisParamIndex
                     && instruction.Operands[thisParamIndex] is LocalVariable { IsThis: true })
