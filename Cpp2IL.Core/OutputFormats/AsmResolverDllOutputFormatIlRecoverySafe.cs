@@ -1030,6 +1030,90 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             body.InitializeLocals = true;
     }
 
+    /// <summary>
+    /// Demotes members a caller outside the assembly could not legally use: a public field, return type or
+    /// parameter whose type is internal is CS0050/CS0052 in the decompiled C#. The modifiers come from the
+    /// metadata and can legitimately disagree, and the member is the smaller thing to change.
+    /// </summary>
+    /// <remarks>
+    /// Works on full names rather than on signature objects. AsmResolver represents a reference to a type in the
+    /// same module in more than one shape, and an earlier object-based version silently matched nothing.
+    /// </remarks>
+    private static void DemoteMembersExposingInternalTypes(List<AssemblyDefinition> assemblies)
+    {
+        foreach (var assembly in assemblies)
+        foreach (var module in assembly.Modules)
+        {
+            var hidden = module.GetAllTypes()
+                .Where(type => !IsTypeVisible(type))
+                .Select(type => type.FullName)
+                .ToHashSet();
+
+            _hiddenTypes += hidden.Count;
+            if (hidden.Count == 0)
+                continue;
+
+            static string BaseName(string? fullName)
+            {
+                if (fullName is null) return "";
+                return fullName.TrimEnd('&', '*', ']').Replace("[]", "");
+            }
+
+            foreach (var type in module.GetAllTypes())
+            {
+                // Only members reachable from outside can produce the error.
+                if (!IsTypeVisible(type))
+                    continue;
+
+                foreach (var field in type.Fields)
+                {
+                    if (!field.IsPublic || !hidden.Contains(BaseName(field.Signature?.FieldType?.FullName)))
+                        continue;
+
+                    field.Attributes = (field.Attributes & ~FieldAttributes.FieldAccessMask) | FieldAttributes.Assembly;
+                    _demotedForAccessibility++;
+                }
+
+                foreach (var method in type.Methods)
+                {
+                    if (!method.IsPublic)
+                        continue;
+
+                    var signature = method.Signature;
+                    if (signature is null)
+                        continue;
+
+                    var offending = hidden.Contains(BaseName(signature.ReturnType?.FullName))
+                        || signature.ParameterTypes.Any(parameter => hidden.Contains(BaseName(parameter?.FullName)));
+
+                    if (!offending)
+                        continue;
+
+                    method.Attributes = (method.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Assembly;
+                    _demotedForAccessibility++;
+                }
+            }
+        }
+    }
+
+    private static int _demotedForAccessibility;
+    private static int _hiddenTypes;
+
+    private static bool IsTypeVisible(TypeDefinition type)
+    {
+        for (var current = type; current is not null; current = current.DeclaringType)
+        {
+            if (current.DeclaringType is null)
+            {
+                if (!current.IsPublic) return false;
+            }
+            else if (!(current.IsNestedPublic || current.IsNestedFamily || current.IsNestedFamilyOrAssembly))
+                return false;
+        }
+
+        return true;
+    }
+
     private static (string? Reason, string Detail) FindIssue(CilMethodBody body)
         => FindIssue(body, out _);
 
@@ -1105,6 +1189,14 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         {
             MethodAnalysisContext.DeferAnalysisDataRelease = false;
         }
+
+        // Accessibility fixup. IL does not enforce visibility, but C# does: a public member whose signature mentions
+        // an internal type is CS0050/CS0052, and the recovery keeps whatever modifiers the metadata recorded. Demoting
+        // the member is the minimal repair - type visibility is left alone because other assemblies may reference it.
+        if (Environment.GetEnvironmentVariable("CPP2IL_FIX_ACCESSIBILITY") == "1")
+            DemoteMembersExposingInternalTypes(ret);
+        if (Environment.GetEnvironmentVariable("CPP2IL_FIX_ACCESSIBILITY") == "1")
+            Logger.InfoNewline($"[IlRecoverySafe] accessibility demotions={_demotedForAccessibility} hiddenTypes={_hiddenTypes}", "IlRecoverySafe");
 
         var stubPlaceholder = _placeholder;
         var issues = _issues.Count;
