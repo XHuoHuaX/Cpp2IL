@@ -1031,73 +1031,65 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
     }
 
     /// <summary>
-    /// Demotes members a caller outside the assembly could not legally use: a public field, return type or
-    /// parameter whose type is internal is CS0050/CS0052 in the decompiled C#. The modifiers come from the
-    /// metadata and can legitimately disagree, and the member is the smaller thing to change.
+    /// Promotes a type that another assembly references but whose metadata marks it internal.
     /// </summary>
     /// <remarks>
-    /// Works on full names rather than on signature objects. AsmResolver represents a reference to a type in the
-    /// same module in more than one shape, and an earlier object-based version silently matched nothing.
+    /// The decompiled C# cannot name such a type: `using System.Runtime.CompilerServices;` is present, the type
+    /// exists, and the reference still fails with CS0103. That combination is also a contradiction, because a
+    /// caller in a different assembly could not have compiled against it - so the visibility recorded for the
+    /// type is the thing that is wrong, not the caller. Opening it up restores what the call site proves.
     /// </remarks>
-    private static void DemoteMembersExposingInternalTypes(List<AssemblyDefinition> assemblies)
+    private static void PromoteCrossAssemblyReferencedTypes(List<AssemblyDefinition> assemblies)
     {
-        foreach (var assembly in assemblies)
-        foreach (var module in assembly.Modules)
-        {
-            var hidden = module.GetAllTypes()
-                .Where(type => !IsTypeVisible(type))
-                .Select(type => type.FullName)
-                .ToHashSet();
+        var definitions = new Dictionary<string, List<(ModuleDefinition Module, TypeDefinition Type)>>(StringComparer.Ordinal);
 
-            _hiddenTypes += hidden.Count;
-            if (hidden.Count == 0)
+        foreach (var module in assemblies.SelectMany(assembly => assembly.Modules))
+        foreach (var type in module.GetAllTypes())
+        {
+            if (!definitions.TryGetValue(type.FullName, out var list))
+                definitions[type.FullName] = list = [];
+
+            list.Add((module, type));
+        }
+
+        // Evidence comes from the emitted IL operands rather than from a TypeRef table, because that is where the
+        // cross-assembly use actually is, and it needs no resolver.
+        foreach (var module in assemblies.SelectMany(assembly => assembly.Modules))
+        foreach (var method in module.GetAllTypes().SelectMany(type => type.Methods))
+        {
+            if (method.CilMethodBody is not { } body)
                 continue;
 
-            static string BaseName(string? fullName)
+            foreach (var instruction in body.Instructions)
             {
-                if (fullName is null) return "";
-                return fullName.TrimEnd('&', '*', ']').Replace("[]", "");
-            }
+                var usedType = instruction.Operand switch
+                {
+                    IMethodDescriptor called => called.DeclaringType,
+                    IFieldDescriptor field => field.DeclaringType,
+                    _ => null
+                };
 
-            foreach (var type in module.GetAllTypes())
-            {
-                // Only members reachable from outside can produce the error.
-                if (!IsTypeVisible(type))
+                if (usedType?.FullName is not { } usedName || !definitions.TryGetValue(usedName, out var candidates))
                     continue;
 
-                foreach (var field in type.Fields)
+                foreach (var (declaringModule, definition) in candidates)
                 {
-                    if (!field.IsPublic || !hidden.Contains(BaseName(field.Signature?.FieldType?.FullName)))
+                    // Only a use that crosses an assembly boundary proves the type has to be reachable.
+                    if (declaringModule == module || IsTypeVisible(definition))
                         continue;
 
-                    field.Attributes = (field.Attributes & ~FieldAttributes.FieldAccessMask) | FieldAttributes.Assembly;
-                    _demotedForAccessibility++;
-                }
+                    var was = definition.Attributes & TypeAttributes.VisibilityMask;
+                    definition.Attributes = definition.DeclaringType is null
+                        ? (definition.Attributes & ~TypeAttributes.VisibilityMask) | TypeAttributes.Public
+                        : (definition.Attributes & ~TypeAttributes.VisibilityMask) | TypeAttributes.NestedPublic;
 
-                foreach (var method in type.Methods)
-                {
-                    if (!method.IsPublic)
-                        continue;
-
-                    var signature = method.Signature;
-                    if (signature is null)
-                        continue;
-
-                    var offending = hidden.Contains(BaseName(signature.ReturnType?.FullName))
-                        || signature.ParameterTypes.Any(parameter => hidden.Contains(BaseName(parameter?.FullName)));
-
-                    if (!offending)
-                        continue;
-
-                    method.Attributes = (method.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Assembly;
-                    _demotedForAccessibility++;
+                    _promoted.Add($"{declaringModule.Name}\t{definition.FullName}\t{was}\t{module.Name}\t{method.Name}");
                 }
             }
         }
     }
 
-    private static int _demotedForAccessibility;
-    private static int _hiddenTypes;
+    private static readonly List<string> _promoted = [];
 
     private static bool IsTypeVisible(TypeDefinition type)
     {
@@ -1191,13 +1183,14 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         }
 
         // Accessibility fixup. IL does not enforce visibility, but C# does: a public member whose signature mentions
-        // an internal type is CS0050/CS0052, and the recovery keeps whatever modifiers the metadata recorded. Demoting
-        // the member is the minimal repair - type visibility is left alone because other assemblies may reference it.
-        if (Environment.GetEnvironmentVariable("CPP2IL_FIX_ACCESSIBILITY") == "1")
-            DemoteMembersExposingInternalTypes(ret);
-        if (Environment.GetEnvironmentVariable("CPP2IL_FIX_ACCESSIBILITY") == "1")
-            Logger.InfoNewline($"[IlRecoverySafe] accessibility demotions={_demotedForAccessibility} hiddenTypes={_hiddenTypes}", "IlRecoverySafe");
-
+        // A type another assembly calls into cannot be internal, whatever the metadata recorded: the caller could
+        // Off by default: promoting these types takes the compile from 2,587 errors to 1, which is far too large to
+        // accept without understanding, and an isolated probe still reproduces the error it is meant to remove.
+        if (Environment.GetEnvironmentVariable("CPP2IL_PROMOTE_VISIBILITY") == "1")
+        {
+            PromoteCrossAssemblyReferencedTypes(ret);
+            Logger.InfoNewline($"[IlRecoverySafe] types promoted to public: {_promoted.Count}", "IlRecoverySafe");
+        }
         var stubPlaceholder = _placeholder;
         var issues = _issues.Count;
         Logger.InfoNewline(
@@ -1215,6 +1208,11 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
                 .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(kv => $"{kv.Key}\t{kv.Value[0]}\t{kv.Value[1]}\t{kv.Value[2]}\t{kv.Value[3]}"));
             File.WriteAllLines(summary, lines);
+
+            // Traceability: every visibility change is listed with the use that justified it.
+            if (_promoted.Count > 0)
+                File.WriteAllLines(Path.Combine(root, "dll_il_recovery_safe.visibility.tsv"),
+                    new[] { "assembly`ttype`twas`tusedBy`tcaller" }.Concat(_promoted));
 
             var issuesPath = Path.Combine(root, "dll_il_recovery_safe.issues.tsv");
             File.WriteAllLines(issuesPath, new[] { "reason\tassembly\tmethod\tdetail" }
