@@ -910,6 +910,9 @@ public static class IlGenerator
         return instructions.ToList().GetRange(startIndex, instructions.Count - startIndex); // Return added IL
     }
     
+    private static readonly bool AllowLambdaDelegateTargets =
+        Environment.GetEnvironmentVariable("CPP2IL_ALLOW_LAMBDA_DELEGATES") == "1";
+
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
 
     /// <summary>
@@ -983,7 +986,7 @@ public static class IlGenerator
         // synthesised for a source-level lambda. Naming it with ldftn makes ILSpy inline it as a lambda,
         // and it then emits that method's own attributes inside the expression, which does not parse and
         // takes the whole file's method bodies with it. Leaving the site degraded is strictly better.
-        if (target.Name.Contains('<') || target.Name.Contains('>'))
+        if (!AllowLambdaDelegateTargets && (target.Name.Contains('<') || target.Name.Contains('>')))
             return false;
 
         if (target.IsStatic)
