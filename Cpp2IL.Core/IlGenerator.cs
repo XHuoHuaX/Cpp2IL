@@ -551,7 +551,7 @@ public static class IlGenerator
                     && FindDelegateTarget(context, instruction) is { } delegateTargetMove
                     && delegateTargetMove.Operands[1] is RuntimeMethodInfoAnalysisContext delegateTarget
                     && FindDelegateCtor(delegateType) is { } delegateCtor
-                    && IsEmittableDelegateTarget(context, delegateTarget.RepresentedMethod))
+                    && IsEmittableDelegateTarget(context, delegateTarget.RepresentedMethod, DelegateReceiverOf(instruction, fusedConstructors)))
                 {
                     // IL2CPP creates a delegate as "allocate the delegate type" plus a separate
                     // `Move <local>, methodof(M)` carrying the MethodInfo. Both halves are present, so the
@@ -567,7 +567,10 @@ public static class IlGenerator
 
                     if (delegateTargetMethod.IsStatic)
                         instructions.Add(CilOpCodes.Ldnull);
-                    else
+                        else if (DelegateReceiverOf(instruction, fusedConstructors) is { } delegateReceiver
+                                 && delegateReceiver is not LocalVariable { IsThis: true })
+                            LoadOperand(delegateReceiver, method, locals, writeLine, delegateTargetMethod.DeclaringType);
+                        else
                         LoadOperand(context.Locals.First(l => l.IsThis), method, locals, writeLine);
 
                     instructions.Add(CilOpCodes.Ldftn, delegateTargetMethod.ToMethodDescriptor());
@@ -964,7 +967,7 @@ public static class IlGenerator
     /// does not compile (<c>CS0120</c>).</item>
     /// </list>
     /// </summary>
-    private static bool IsEmittableDelegateTarget(MethodAnalysisContext context, MethodAnalysisContext target)
+    private static bool IsEmittableDelegateTarget(MethodAnalysisContext context, MethodAnalysisContext target, IOperand? receiver)
     {
         if (target.DeclaringType is GenericInstanceTypeAnalysisContext)
             return false;
@@ -979,12 +982,32 @@ public static class IlGenerator
         if (target.IsStatic)
             return true;
 
-        // An instance target must actually be reachable from this method's receiver; a lambda lifted into a
-        // display class cannot call an instance method of the enclosing type.
-        return context.Locals.FirstOrDefault(l => l.IsThis)?.Type is { } thisType
-               && target.DeclaringType is { } declaringType
-               && thisType.IsAssignableTo(declaringType);
+        // The receiver has to be something whose static type we can name. `this` is the usual case, but a
+        // delegate over a freshly allocated helper passes that helper instead:
+        //   new Action(chainPoint, methodof(ChainPoint::Destroy))
+        // Refusing those is what left them as `new Action(chainPoint, (IntPtr)0)` - a delegate pointing
+        // nowhere. The ctor's object argument says what the ldftn receiver will be, so judge that instead.
+        if (target.DeclaringType is not { } delegateDeclaringType)
+            return false;
+
+        var receiverType = receiver switch
+        {
+            LocalVariable local => local.Type,
+            _ => context.Locals.FirstOrDefault(l => l.IsThis)?.Type
+        };
+
+        return receiverType is not null && receiverType.IsAssignableTo(delegateDeclaringType);
     }
+
+    /// <summary>
+    /// The object a delegate constructor binds to, recovered from the paired
+    /// <c>D::.ctor(object, methodof(M))</c> call. `this` is only correct when the site passes the enclosing
+    /// receiver; binding a helper's method to `this` would call a method of the wrong type.
+    /// </summary>
+    private static IOperand? DelegateReceiverOf(Instruction newobj, IReadOnlyDictionary<Instruction, FusedConstructor> fusedConstructors)
+        => fusedConstructors.TryGetValue(newobj, out var fused) && fused.Arguments.Length > 0
+            ? fused.Arguments[0]
+            : null;
 
     /// <summary>The type a <c>Newobj</c> allocates, when the operand names one.</summary>
     private static TypeAnalysisContext? AllocatedType(Instruction newobj) =>

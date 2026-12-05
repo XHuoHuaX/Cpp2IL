@@ -344,7 +344,13 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             }
         }
 
-        Logger.InfoNewline($"[IlRecoverySafe] accessibility: {widenedFields} field(s), {widenedMethods} method(s) and {widenedTypes} type(s) widened to public; {renamedFields} field(s) renamed to avoid a member-name collision", "IlRecoverySafe");
+
+          // A member the game already declared public may still name a type the widening pass only raised to
+          // internal (it deliberately never publishes). That is CS0052/CS0050, and one such error makes the
+          // compiler skip every method body, collapsing the assemblys error count to that single line
+          // (FINDING-065). Demote the member: nothing outside the assembly could use it anyway.
+          DemoteMembersExposingHiddenTypes(assemblies);
+        Logger.InfoNewline($"[IlRecoverySafe] accessibility: {widenedFields} field(s), {widenedMethods} method(s) and {widenedTypes} type(s) widened to public; {renamedFields} field(s) renamed to avoid a member-name collision; {_demoted.Count} member(s) demoted to internal to keep CS0050/CS0052 out", "IlRecoverySafe");
     }
 
     /// <summary>
@@ -1089,6 +1095,132 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         }
     }
 
+    /// <summary>诊断：统计"公开成员暴露了本程序集内不可见类型"的情形，以及签名读不出来的数量。</summary>
+    private static void ReportAccessibilityMismatches(List<AssemblyDefinition> assemblies)
+    {
+        var nullSignatures = 0;
+        var mismatches = 0;
+
+        foreach (var module in assemblies.SelectMany(a => a.Modules))
+        {
+            var hidden = module.GetAllTypes()
+                .Where(t => !IsTypeVisible(t))
+                .Select(t => t.FullName)
+                .ToHashSet(StringComparer.Ordinal);
+
+            foreach (var type in module.GetAllTypes())
+            {
+                if (!IsTypeVisible(type))
+                    continue;
+
+                foreach (var field in type.Fields)
+                {
+                    if (!field.IsPublic)
+                        continue;
+
+                    if (field.Signature is null)
+                    {
+                        nullSignatures++;
+                        continue;
+                    }
+
+                    if (hidden.Contains(field.Signature.FieldType.FullName))
+                        mismatches++;
+                }
+            }
+        }
+
+        Logger.InfoNewline($"[IlRecoverySafe] accessibility diag: nullSignatures={nullSignatures} mismatches={mismatches}", "IlRecoverySafe");
+    }
+    /// <summary>
+    /// Demotes a public member whose signature names a type that is not visible outside this assembly.
+    /// </summary>
+    /// <remarks>
+    /// The widening pass raises member visibility and their types only as far as internal, deliberately never
+    /// public. A field the game *already* declared public and whose type is internal therefore stays inconsistent,
+    /// which is CS0052 in the decompiled C# - and one such error is enough to stop the compiler binding any
+    /// method body, so the whole assemblys error count collapses to that single line (FINDING-065).
+    ///
+    /// Demoting the member rather than publishing the type follows the existing rule: nothing outside the
+    /// assembly can legitimately use a member whose type it cannot name.
+    /// </remarks>
+    private static void DemoteMembersExposingHiddenTypes(List<AssemblyDefinition> assemblies)
+    {
+        foreach (var module in assemblies.SelectMany(assembly => assembly.Modules))
+        {
+            var hidden = module.GetAllTypes()
+                .Where(type => !IsTypeVisible(type))
+                .Select(type => type.FullName)
+                .ToHashSet(StringComparer.Ordinal);
+
+            _accessibilityScanned += module.GetAllTypes().Count();
+
+            foreach (var type in module.GetAllTypes())
+            {
+                // A member of a type that is itself hidden cannot clash: the whole surface is already internal.
+                if (!IsTypeVisible(type))
+                    continue;
+
+                foreach (var field in type.Fields)
+                {
+                    if (!field.IsPublic)
+                        continue;
+
+                    if (field.Signature is null)
+                    {
+                        _nullSignatures++;
+                        continue;
+                    }
+
+                    if (Environment.GetEnvironmentVariable("CPP2IL_ACCESS_DIAG") == "1" && type.FullName.Contains("FsmContext"))
+                        _diag.Add($"field {type.FullName}::{field.Name} isPublic={field.IsPublic} type={field.Signature.FieldType?.FullName} sig={field.Signature.FieldType?.GetType().Name} inHidden={hidden.Contains(field.Signature.FieldType?.FullName ?? "")} hiddenCount={hidden.Count} lexerInHidden={hidden.Contains("LitJson.Lexer")}");
+                    if (!NamesHiddenType(field.Signature.FieldType, hidden))
+                        continue;
+
+                    field.Attributes = (field.Attributes & ~FieldAttributes.FieldAccessMask) | FieldAttributes.Assembly;
+                    _demoted.Add($"field`t{module.Name}`t{type.FullName}::{field.Name}`t{field.Signature.FieldType.FullName}");
+                }
+
+                foreach (var method in type.Methods)
+                {
+                    if (!method.IsPublic || method.Signature is null)
+                        continue;
+
+                    var offending = NamesHiddenType(method.Signature.ReturnType, hidden)
+                        ? method.Signature.ReturnType?.FullName
+                        : method.Signature.ParameterTypes.FirstOrDefault(p => NamesHiddenType(p, hidden))?.FullName;
+
+                    if (offending is null)
+                        continue;
+
+                    method.Attributes = (method.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Assembly;
+                    _demoted.Add($"method`t{module.Name}`t{type.FullName}::{method.Name}`t{offending}");
+                }
+            }
+        }
+    }
+
+    /// <summary>Whether the signature names a type from <paramref name="hidden"/>, looking through wrappers.</summary>
+    private static bool NamesHiddenType(TypeSignature? signature, HashSet<string> hidden)
+    {
+        switch (signature)
+        {
+            case null: return false;
+            case ByReferenceTypeSignature byRef: return NamesHiddenType(byRef.BaseType, hidden);
+            case PointerTypeSignature pointer: return NamesHiddenType(pointer.BaseType, hidden);
+            case SzArrayTypeSignature array: return NamesHiddenType(array.BaseType, hidden);
+            case GenericInstanceTypeSignature generic:
+                if (generic.GenericType is { } definition && hidden.Contains(definition.FullName)) return true;
+                return generic.TypeArguments.Any(argument => NamesHiddenType(argument, hidden));
+            default: return hidden.Contains(signature.FullName);
+        }
+    }
+
+    private static readonly List<string> _diag = [];
+    private static int _accessibilityScanned;
+    private static int _nullSignatures;
+    private static readonly List<string> _demoted = [];
+
     private static readonly List<string> _promoted = [];
 
     private static bool IsTypeVisible(TypeDefinition type)
@@ -1186,6 +1318,10 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         // A type another assembly calls into cannot be internal, whatever the metadata recorded: the caller could
         // Off by default: promoting these types takes the compile from 2,587 errors to 1, which is far too large to
         // accept without understanding, and an isolated probe still reproduces the error it is meant to remove.
+        // A public member naming an internal type is CS0052/CS0050, and one such error stops the compiler
+        // binding any method body - the whole error count then collapses to that single line (FINDING-065).
+        // Unconditional: this is a correctness fix, not an experiment.
+
         if (Environment.GetEnvironmentVariable("CPP2IL_PROMOTE_VISIBILITY") == "1")
         {
             PromoteCrossAssemblyReferencedTypes(ret);
@@ -1201,6 +1337,8 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         var root = Environment.CurrentDirectory;
         try
         {
+            if (_diag.Count > 0)
+                File.WriteAllLines(Path.Combine(root, "dll_il_recovery_safe.accessdiag.tsv"), _diag);
             var summary = Path.Combine(root, "dll_il_recovery_safe.summary.tsv");
             var lines = new List<string> { "assembly\tclean\tplaceholder\texception\tskipped" };
             lines.AddRange(_perAssembly
