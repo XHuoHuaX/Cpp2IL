@@ -573,7 +573,13 @@ public static class IlGenerator
                         else
                         LoadOperand(context.Locals.First(l => l.IsThis), method, locals, writeLine);
 
-                    instructions.Add(CilOpCodes.Ldftn, delegateTargetMethod.ToMethodDescriptor());
+                    // Close the reference onto the instance when the target sits on one, otherwise the ldftn
+                    // names the open definition and no C# compiler can express it.
+                    var delegateDescriptor = delegateTargetMethod.DeclaringType is GenericInstanceTypeAnalysisContext delegateInstance
+                        ? delegateTargetMethod.ToMethodDescriptorOnInstance(delegateInstance)
+                        : delegateTargetMethod.ToMethodDescriptor();
+
+                    instructions.Add(CilOpCodes.Ldftn, delegateDescriptor);
                     instructions.Add(CilOpCodes.Newobj, delegateCtor);
 
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
@@ -969,8 +975,9 @@ public static class IlGenerator
     /// </summary>
     private static bool IsEmittableDelegateTarget(MethodAnalysisContext context, MethodAnalysisContext target, IOperand? receiver)
     {
-        if (target.DeclaringType is GenericInstanceTypeAnalysisContext)
-            return false;
+        // A method declared on a generic instance used to be rejected here because ToMethodDescriptor() names
+        // the open definition, which no C# compiler can express. The instance is known, so the reference is
+        // closed the same way a generic call site closes it.
 
         // A compiler-generated method (`<Method>b__0`, `<>9__32_0`) is the lambda body the C# compiler
         // synthesised for a source-level lambda. Naming it with ldftn makes ILSpy inline it as a lambda,
