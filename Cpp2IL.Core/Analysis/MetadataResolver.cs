@@ -426,6 +426,22 @@ public static class MetadataResolver
             if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates) || candidates.Count < 2)
                 continue;
 
+            // 链接器会把实现完全相同的方法折叠到同一地址，于是同一个地址下的候选可能参数个数天差地别
+            // （实测：一个地址既有 0 参 getter，也有带 1 个 bool 的方法）。而这条指令携带的操作数个数是固定的：
+            // 目标 + （Call 才有返回值槽）+ （实例方法才有接收者）+ 每个参数一个。
+            // 所以"参数个数对不上"的候选**不可能是被调用者** —— 这是演绎排除，不是猜测。
+            var operandCount = instruction.Operands.Count;
+            var operandBase = instruction.OpCode == OpCode.Call ? 2 : 1;
+            var arityMatched = candidates.Where(c => operandBase + (c.IsStatic ? 0 : 1) + c.Parameters.Count == operandCount).ToList();
+
+            // 一个都匹配不上说明前提有错（操作数已被别的 pass 改过等），此时保持原样，不缩小搜索空间。
+            if (arityMatched.Count > 0 && arityMatched.Count < candidates.Count)
+            {
+                candidates = arityMatched;
+                Interlocked.Increment(ref _ambArityFiltered);
+            }
+
+
             // e.g. string.Equals and string.op_Equality, identical params, instance type, and bodies are shared
             // we can't differentiate which is being called but it doesn't matter
             if (AreInterchangeable(candidates))
@@ -513,6 +529,7 @@ public static class MetadataResolver
     private static long _ambNoReceiver;
     private static long _ambAmbiguous;
     private static long _ambNoMatch;
+    private static long _ambArityFiltered;
     private static readonly List<string> _ambSamples = [];
 
     private static void NoteAmbiguousSample(string sample)
@@ -524,10 +541,10 @@ public static class MetadataResolver
         }
     }
 
-    public static (long Resolved, long NoReceiver, long Ambiguous, long NoMatch, List<string> Samples) AmbiguousResolutionStats()
+    public static (long Resolved, long NoReceiver, long Ambiguous, long NoMatch, long ArityFiltered, List<string> Samples) AmbiguousResolutionStats()
     {
         lock (_ambSamples)
-            return (_ambResolved, _ambNoReceiver, _ambAmbiguous, _ambNoMatch, [.. _ambSamples]);
+            return (_ambResolved, _ambNoReceiver, _ambAmbiguous, _ambNoMatch, _ambArityFiltered, [.. _ambSamples]);
     }
 
     private static bool AreInterchangeable(List<MethodAnalysisContext> candidates)
