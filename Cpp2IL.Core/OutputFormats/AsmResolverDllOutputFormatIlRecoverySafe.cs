@@ -1339,6 +1339,13 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         {
             if (_diag.Count > 0)
                 File.WriteAllLines(Path.Combine(root, "dll_il_recovery_safe.accessdiag.tsv"), _diag);
+
+            // 多候选地址解析的失败点：clsy 上 42% 的 placeholder 源于"一个地址对应几百万个方法"（代码折叠），
+            // 必须知道它卡在哪一步，否则只能猜。
+            var ambiguous = MetadataResolver.AmbiguousResolutionStats();
+            Logger.InfoNewline($"[IlRecoverySafe] ambiguous calls: resolved={ambiguous.Resolved} noReceiver={ambiguous.NoReceiver} ambiguousInChain={ambiguous.Ambiguous} noMatchInChain={ambiguous.NoMatch}", "IlRecoverySafe");
+            if (ambiguous.Samples.Count > 0)
+                File.WriteAllLines(Path.Combine(root, "dll_il_recovery_safe.ambiguous.tsv"), ambiguous.Samples);
             var summary = Path.Combine(root, "dll_il_recovery_safe.summary.tsv");
             var lines = new List<string> { "assembly\tclean\tplaceholder\texception\tskipped" };
             lines.AddRange(_perAssembly

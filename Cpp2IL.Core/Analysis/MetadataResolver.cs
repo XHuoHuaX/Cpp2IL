@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -452,7 +453,11 @@ public static class MetadataResolver
             }
 
             if (GetReceiver(instruction) is not { Type: { } receiverType } receiver)
+            {
+                Interlocked.Increment(ref _ambNoReceiver);
+                NoteAmbiguousSample($"no-receiver\t0x{target.UnsignedValue:X}\tcandidates={candidates.Count}");
                 continue;
+            }
 
             // Prefer picking base ctor if we are a ctor
             var callerIsCtor = method.Name == ".ctor" && receiver.IsThis;
@@ -460,21 +465,39 @@ public static class MetadataResolver
             // Handle methods with shared bodies
             var match = default(MethodAnalysisContext);
 
+            // 诊断用：记录是"歧义 break"还是"链走完没匹配"
+            var brokeOnAmbiguity = false;
+            var deepestType = receiverType;
+
             for (var type = receiverType; type != null && match == null; type = type.BaseType)
             {
+                deepestType = type;
                 var matches = candidates.Where(c => !c.IsStatic && IsSameType(c.DeclaringType, type)).ToList();
 
                 if (matches.Count > 1 && callerIsCtor)
                     matches = matches.Where(c => c.Name == ".ctor").ToList();
 
                 if (matches.Count > 1)
+                {
+                    brokeOnAmbiguity = true;
+                    Interlocked.Increment(ref _ambAmbiguous);
+                    NoteAmbiguousSample($"ambiguous\t0x{target.UnsignedValue:X}\treceiver={receiverType.FullName}\tat={type.FullName}\tmatches={matches.Count}\tcandidates={candidates.Count}");
                     break;
+                }
 
                 match = matches.SingleOrDefault();
             }
 
             if (match == null)
+            {
+                if (!brokeOnAmbiguity)
+                    Interlocked.Increment(ref _ambNoMatch);
+                    NoteAmbiguousSample($"no-match-in-chain\t0x{target.UnsignedValue:X}\treceiver={receiverType.FullName}\tdeepest={deepestType?.FullName}\tcandidates={candidates.Count}");
+
                 continue;
+            }
+
+            Interlocked.Increment(ref _ambResolved);
 
             instruction.SetOperand(0, match);
             match.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, match);
@@ -482,6 +505,29 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    // 诊断：多候选地址解析失败在哪一步。clsy 的 44,017 个 placeholder 里 18,484 是 "Method not found"，
+    // 其中 8,714 的地址在 MethodsByAddress 里有几百万个候选（IL2CPP 代码折叠），必须知道它卡在哪。
+    private static long _ambResolved;
+    private static long _ambNoReceiver;
+    private static long _ambAmbiguous;
+    private static long _ambNoMatch;
+    private static readonly List<string> _ambSamples = [];
+
+    private static void NoteAmbiguousSample(string sample)
+    {
+        lock (_ambSamples)
+        {
+            if (_ambSamples.Count < 400)
+                _ambSamples.Add(sample);
+        }
+    }
+
+    public static (long Resolved, long NoReceiver, long Ambiguous, long NoMatch, List<string> Samples) AmbiguousResolutionStats()
+    {
+        lock (_ambSamples)
+            return (_ambResolved, _ambNoReceiver, _ambAmbiguous, _ambNoMatch, [.. _ambSamples]);
     }
 
     private static bool AreInterchangeable(List<MethodAnalysisContext> candidates)
