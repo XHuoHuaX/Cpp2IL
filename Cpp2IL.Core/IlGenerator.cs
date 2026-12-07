@@ -8,6 +8,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils.AsmResolver;
@@ -140,6 +141,15 @@ public static class IlGenerator
             foreach (var instruction in context.ControlFlowGraph!.Blocks.SelectMany(b => b.Instructions))
                 Console.WriteLine($"[isil]   {instruction}");
         }
+
+        // Untyped slots stay `object` in the decompiled C#, where arithmetic on them cannot compile. The pass
+        // infers their types from every place the value is produced or consumed - see LocalTypeInference.
+        //
+        // Off by default because it trades one axis for the other: Assembly-CSharp 2,362 -> 2,174 C# errors, but
+        // methods failing ILVerify 1,769 -> 1,878 (docs/FINDING-071). Which side matters more is a product call,
+        // so the default keeps the IL behaviour it had.
+        if (Environment.GetEnvironmentVariable("CPP2IL_INFER_LOCAL_TYPES") == "1")
+            LocalTypeInference.Apply(context);
 
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
