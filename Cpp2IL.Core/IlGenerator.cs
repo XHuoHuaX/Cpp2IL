@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -1437,7 +1437,7 @@ public static class IlGenerator
                     Console.WriteLine($"[uml]\tbase={Desc(memory.Base)}\tindex={Desc(memory.Index)}\taddend={memory.Addend}\tscale={memory.Scale}");
                 }
 
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
+                  instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand + DescribeClassField(memory)));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
@@ -1585,6 +1585,34 @@ public static class IlGenerator
     }
 
     // A local that stands for a type rather than for an instance of one.
+
+    /// <summary>
+    /// `Il2CppClass` 的字段偏移表（<see cref="Il2CppClassUsefulOffsets"/>）一直存在，但**没有任何发射路径查过它**，
+    /// 于是一个 `[klass + 0x128]`（vtable）和"完全未知的内存读"在诊断里长得一模一样。
+    /// 这里在消息上补出字段名，让后续分析能按语义分类；不改变发射的行为，也不改变 issue 计数。
+    /// </summary>
+    private static string DescribeClassField(MemoryOperand memory)
+    {
+        if (memory.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext classHandle })
+            return string.Empty;
+
+        var appContext = classHandle.AppContext;
+        if (appContext == null)
+            return string.Empty;
+
+        var is32Bit = appContext.Binary.is32Bit;
+        var metadataVersion = appContext.MetadataVersion;
+        var offset = (uint)memory.Addend;
+
+        if (Il2CppClassUsefulOffsets.GetOffsetName(offset, is32Bit) is { } name)
+            return $" [Il2CppClass::{name}]";
+
+        if (Il2CppClassUsefulOffsets.IsPointerIntoVtable(offset, metadataVersion, is32Bit))
+            return " [Il2CppClass::vtable+slot]";
+
+        return string.Empty;
+    }
+
     private static bool IsTypeHandleLocal(LocalVariable local) => local.Type is RuntimeClassTypeAnalysisContext
         or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
         or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext;
