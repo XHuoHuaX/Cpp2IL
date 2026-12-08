@@ -471,12 +471,22 @@ public static class MetadataResolver
             if (GetReceiver(instruction) is not { Type: { } receiverType } receiver)
             {
                 Interlocked.Increment(ref _ambNoReceiver);
-                NoteAmbiguousSample($"no-receiver\t0x{target.UnsignedValue:X}\tcandidates={candidates.Count}");
+                var receiverIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
+                var receiverOperand = receiverIndex < instruction.Operands.Count ? instruction.Operands[receiverIndex] : null;
+                var receiverDesc = receiverOperand switch
+                {
+                    null => "<missing>",
+                    LocalVariable lv => $"Local({lv.Register.Name}, type={(lv.Type?.FullName ?? "null")})",
+                    _ => $"{receiverOperand.GetType().Name}({receiverOperand})"
+                };
+                NoteAmbiguousSample($"no-receiver\t0x{target.UnsignedValue:X}\tcandidates={candidates.Count}\toperandCount={instruction.Operands.Count}\treceiver={receiverDesc}");
                 continue;
             }
 
             // Prefer picking base ctor if we are a ctor
             var callerIsCtor = method.Name == ".ctor" && receiver.IsThis;
+
+            var matchRoot = receiverType;
 
             // Handle methods with shared bodies
             var match = default(MethodAnalysisContext);
@@ -530,6 +540,7 @@ public static class MetadataResolver
     private static long _ambAmbiguous;
     private static long _ambNoMatch;
     private static long _ambArityFiltered;
+    private static long _ambStaticFirstArg;
     private static readonly List<string> _ambSamples = [];
 
     private static void NoteAmbiguousSample(string sample)
