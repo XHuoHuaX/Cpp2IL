@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
@@ -1346,6 +1346,19 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             Logger.InfoNewline($"[IlRecoverySafe] ambiguous calls: resolved={ambiguous.Resolved} noReceiver={ambiguous.NoReceiver} ambiguousInChain={ambiguous.Ambiguous} noMatchInChain={ambiguous.NoMatch} arityFiltered={ambiguous.ArityFiltered}", "IlRecoverySafe");
             if (ambiguous.Samples.Count > 0)
                 File.WriteAllLines(Path.Combine(root, "dll_il_recovery_safe.ambiguous.tsv"), ambiguous.Samples);
+
+            // 静态字段识别失败的直方图：它一直在收集，但从未落盘，等于没有。
+            // `Unmanaged memory load` 占 clsy 的 35%，而这些读里最高频的偏移正好是静态字段指针，
+            // 所以"为什么没被识别成 ldsfld"是下一步必须先看清的事。
+            if (Analysis.LocalVariables.StaticFieldDiag.Count > 0)
+            {
+                var sfLines = Analysis.LocalVariables.StaticFieldDiag
+                    .OrderByDescending(kv => kv.Value)
+                    .Select(kv => $"{kv.Key}`t{kv.Value}");
+                File.WriteAllLines(Path.Combine(root, "dll_il_recovery_safe.staticfields.tsv"),
+                    new[] { "reason`tcount" }.Concat(sfLines));
+                Logger.InfoNewline($"[IlRecoverySafe] static-field diagnostics: {Analysis.LocalVariables.StaticFieldDiag.Count} reason(s)", "IlRecoverySafe");
+            }
             var summary = Path.Combine(root, "dll_il_recovery_safe.summary.tsv");
             var lines = new List<string> { "assembly\tclean\tplaceholder\texception\tskipped" };
             lines.AddRange(_perAssembly
