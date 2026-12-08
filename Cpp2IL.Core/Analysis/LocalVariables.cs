@@ -123,23 +123,6 @@ public static class LocalVariables
 
                     return;
                 }
-
-                // 同一个栈槽还可能以 `stack_N` 伪寄存器进来：调用约定解析器返回 StackOffset，
-                // StackAnalyzer 把它命名成 stack_N，再由本方法开头映射成**无类型**的 vN。
-                // 不在这里贴类型的话，栈上的接收者永远 Type == null —— MetadataResolver 拿不到接收者类型，
-                // 只能记成 noReceiver（clsy 实测 73,740 次），消歧整条链路就白费了。
-                // 只有 32 位会走到这里（外层的 is32Bit 分支），ARM64/x64 不受影响。
-                var stackName = offset < 0 ? $"stack_-{-offset:X}" : $"stack_{offset:X}";
-                foreach (var local in locals.Values)
-                {
-                    if (local.Register.Name != stackName)
-                        continue;
-
-                    if (local.Type == null)
-                        local.Type = declared;
-
-                    return;
-                }
             }
 
             // 结构体按值返回时，隐藏的目标指针最后压栈，占 [ebp+8]，整体右移一格。
@@ -161,8 +144,6 @@ public static class LocalVariables
                 cursor += 4;
             }
         }
-
-
 
         method.Locals = locals.Select(kv => kv.Value).Concat(slotLocals.Values).ToList();
 
