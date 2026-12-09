@@ -427,6 +427,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.ResolveTypesAndFields(this);
         PassSnapshot("ResolveTypesAndFields");
 
+        // 字段与局部类型都就绪之后才能判断：这个"取地址"到底有没有意义（见 FieldAddressDemotion）。
+        FieldAddressDemotion.Run(this);
+        PassSnapshot("FieldAddressDemotion");
+
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
         MetadataInitGuardRemover.RunRgctx(this);
         PassSnapshot("Rgctx");
