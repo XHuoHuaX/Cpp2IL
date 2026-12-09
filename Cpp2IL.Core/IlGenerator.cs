@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -1607,8 +1607,29 @@ public static class IlGenerator
         if (Il2CppClassUsefulOffsets.GetOffsetName(offset, is32Bit) is { } name)
             return $" [Il2CppClass::{name}]";
 
+        if (!Il2CppClassUsefulOffsets.IsVtableOffsetKnown(metadataVersion, is32Bit))
+        {
+            // 32 位的 vtable 偏移未知。把"未支持"显式标出来，否则这个桶会永远为空，
+            // 看上去像"这个构建没有这种形状"（审计 D-21）。
+            return offset >= 0x138 ? " [vtable? 偏移未知(32位未支持)]" : string.Empty;
+        }
+
         if (Il2CppClassUsefulOffsets.IsPointerIntoVtable(offset, metadataVersion, is32Bit))
-            return " [Il2CppClass::vtable+slot]";
+        {
+            // vtable 是**内联**的 VirtualInvokeData 数组（64 位每项 16 字节）：
+            //   偏移差 % 16 == 0 → vtable[k].methodPtr（真正的调用目标）
+            //   偏移差 % 16 == 8 → vtable[k].method（MethodInfo*，反射/委托用，不是调用目标）
+            // 两者混在一个桶里会让虚调用恢复把 MethodInfo* 当函数地址（审计 T-18）。
+            var slotOffset = offset - Il2CppClassUsefulOffsets.GetVtableOffset(metadataVersion, is32Bit);
+            var tail = slotOffset % 16;
+
+            return tail switch
+            {
+                0 => " [Il2CppClass::vtable.slot.methodPtr]",
+                8 => " [Il2CppClass::vtable.slot.method]",
+                _ => $" [Il2CppClass::vtable+0x{slotOffset:X}?]"
+            };
+        }
 
         return string.Empty;
     }
