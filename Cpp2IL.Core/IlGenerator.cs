@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -1602,6 +1602,11 @@ public static class IlGenerator
 
         var is32Bit = appContext.Binary.is32Bit;
         var metadataVersion = appContext.MetadataVersion;
+        // 负偏移是帧内槽（局部/参数），不可能是类结构字段。而且 (uint)-8 会绕成 4,294,967,288，
+        // 被算进 vtable 桶的分母 —— 审计指出的溢出（11-增量审核 §"两个代码级问题"）。
+        if (memory.Addend < 0)
+            return string.Empty;
+
         var offset = (uint)memory.Addend;
 
         if (Il2CppClassUsefulOffsets.GetOffsetName(offset, is32Bit) is { } name)
@@ -1611,7 +1616,10 @@ public static class IlGenerator
         {
             // 32 位的 vtable 偏移未知。把"未支持"显式标出来，否则这个桶会永远为空，
             // 看上去像"这个构建没有这种形状"（审计 D-21）。
-            return offset >= 0x138 ? " [vtable? 偏移未知(32位未支持)]" : string.Empty;
+            // 不能写 `offset >= 0x138`：那是 64 位的常量，32 位的 vtable 大约在 0xA0–0xC0，
+            // 于是这个分支在 clsy 上永不触发，"显式标出未支持"实际输出空串，假象原样保留。
+            // 32 位表判定不了它是不是 vtable，就如实说：偏移没命名，且表不完整。
+            return $" [Il2CppClass::+0x{offset:X}? 32位偏移表不完整]";
         }
 
         if (Il2CppClassUsefulOffsets.IsPointerIntoVtable(offset, metadataVersion, is32Bit))
