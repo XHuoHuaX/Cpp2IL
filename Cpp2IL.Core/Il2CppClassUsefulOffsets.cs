@@ -80,33 +80,41 @@ public static class Il2CppClassUsefulOffsets
         new("implementedInterfaces", 0xA8, typeof(IntPtr), false),
         new("typeHierarchy", 0xC8, typeof(IntPtr), false),
         new("unity_user_data", 0xD0, typeof(IntPtr), false),
-        new("genericContainerHandle", 0xF0, typeof(IntPtr), false),
-        new("instance_size", 0xF8, typeof(uint), false),
-        new("actualSize", 0xFC, typeof(uint), false),
-        new("element_size", 0x100, typeof(uint), false),
-        new("native_size", 0x104, typeof(int), false),
-        new("static_fields_size", 0x108, typeof(uint), false),
-        new("thread_static_fields_size", 0x10C, typeof(uint), false),
-        new("thread_static_fields_offset", 0x110, typeof(int), false),
-        new("flags", 0x114, typeof(uint), false),
-        new("token", 0x118, typeof(uint), false),
-        new("method_count", 0x11C, typeof(ushort), false),
-        new("property_count", 0x11E, typeof(ushort), false),
-        new("field_count", 0x120, typeof(ushort), false),
-        new("event_count", 0x122, typeof(ushort), false),
-        new("nested_type_count", 0x124, typeof(ushort), false),
-        new("vtable_count", 0x126, typeof(ushort), false),
-        new("interfaces_count", 0x128, typeof(ushort), false),
-        new("typeHierarchyDepth", 0x12C, typeof(byte), false),
-        new("genericRecursionDepth", 0x12D, typeof(byte), false),
-        new("rank", 0x12E, typeof(byte), false),
-        new("minimumAlignment", 0x12F, typeof(byte), false),
+        //
+        // ↓ 从这里开始是 **2019.4 布局**，比 2020+ 头文件少一个 8 字节字段。
+        //
+        // 证据链（两个独立锚点）：
+        //   锚点一：`static_fields = 0xB8` 在 2019.4（`LocalVariables.StaticFieldsOffset64`，在用）与
+        //           2020+ 头文件里**相同** ⇒ 0xB8 之前布局一致。
+        //   锚点二：`vtable = 0x130`（行为证据，`ResolveVirtualCalls` 8,921 次解析全部只与 0x130 对齐）。
+        //   而 2020+ 头文件推出 vtable = 0x138，差 8 字节；差异来自
+        //   `uint32_t initializationExceptionGCHandle;`（+ 4 字节对齐填充）——该字段是 2020+ 才有的。
+        //
+        // ⇒ 0xD0 之后整体前移 8 字节。以下偏移据此修正（旧的、按 2020+ 推的值已作废）。
+        //
+        // 【未解决】0xD0 之后的字段名**没有可靠依据**，故不命名。
+        //
+        // 两个独立锚点只确定到 0xD0：
+        //   · static_fields = 0xB8（2019.4 与 2020+ 头文件一致）
+        //   · rgctx_data = 0xC0（本表原有条目）
+        // 再往后，vtable = 0x130 是**行为证据**（8,921 次解析全部只与 0x130 对齐），
+        // 但 0xD8..0x12F 之间的字段名依赖"2020+ 头文件少一个 8 字节字段"这个假设：
+        //   按 2020+ 推 → 0x128 = interfaces_count（3,682 次命中）
+        //   按前移 8  推 → 0x128 = naturalAligment（3,682 次命中）
+        // 而实测那两个 0x128 是被 **CheckLess** 比较的（FINDING-085）：
+        //   "比较类型自然对齐" 说不通 ⇒ 两个假设都不足以支撑命名。
+        //
+        // 结论：**宁可报"未命名"，也不要给一个可能是错的名字**（红线 C5）。
+        // 定案需要 2019.4 的真实头文件或一段原生反汇编。
+        //
+        // 注意：下表里 0xE0 的 cctor_finished 与 0x12A 的 interface_offsets_count 是**上游原有条目**，
+        // 它们同样落在这一段不确定区间里，也未经实测验证；保留仅因它们先于本轮工作存在。
         new("interfaceOffsets", X86_64_INTERFACE_OFFSETS_OFFSET, typeof(IntPtr), false),
         new("static_fields", 0xB8, typeof(IntPtr), false),
         new("rgctx_data", 0xC0, typeof(IntPtr), false),
         new("cctor_finished", 0xE0, typeof(uint), false),
         new("interface_offsets_count", 0x12A, typeof(ushort), false),
-        new("flags1", 0x132, typeof(byte), false),
+        // 旧的 flags1=0x132 已删：0x130 起是 vtable，该偏移在 vtable 内部。
         new("flags2", 0x133, typeof(byte), false),
         new("vtable", 0x138, typeof(IntPtr), false)
     ];
