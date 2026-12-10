@@ -1350,6 +1350,16 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             // 静态字段识别失败的直方图：它一直在收集，但从未落盘，等于没有。
             // `Unmanaged memory load` 占 clsy 的 35%，而这些读里最高频的偏移正好是静态字段指针，
             // 所以"为什么没被识别成 ldsfld"是下一步必须先看清的事。
+            // vtable 起点定案用：被成功解析的槽位 addend 全落在 0x130+16k 还是 0x138+16k。
+            if (Analysis.MetadataResolver.VtDiagAddend.Count > 0)
+            {
+                var vtLines = Analysis.MetadataResolver.VtDiagAddend
+                    .OrderByDescending(kv => kv.Value)
+                    .Select(kv => $"0x{kv.Key:X}`t{kv.Value}");
+                File.WriteAllLines(Path.Combine(root, "dll_il_recovery_safe.vtslots.tsv"),
+                    new[] { "addend`tcount" }.Concat(vtLines));
+                Logger.InfoNewline($"[IlRecoverySafe] vtable slot diag: {Analysis.MetadataResolver.VtDiagAddend.Count} distinct addend(s), {Analysis.MetadataResolver.VtDiagAddend.Values.Sum()} hit(s)", "IlRecoverySafe");
+            }
             if (Analysis.LocalVariables.StaticFieldDiag.Count > 0)
             {
                 var sfLines = Analysis.LocalVariables.StaticFieldDiag

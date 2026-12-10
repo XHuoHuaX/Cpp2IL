@@ -21,9 +21,23 @@ public static class Il2CppClassUsefulOffsets
 
     public static bool IsVtableOffsetKnown(float metadataVersion, bool is32Bit) => !is32Bit;
 
+    /// <summary>
+    /// 64 位下 vtable 的起始偏移。
+    ///
+    /// **metadata [24, 27) 用 0x130，不是 0x138。**
+    /// 依据是行为证据，不是推导：`MetadataResolver.ResolveVirtualCalls` 只在
+    /// 「addend − 起点 恰为 16 的整数倍」时解析槽位，实测它在本构建上成功解析了 **8,921 次**，
+    /// 命中的 104 个 addend（0x2D0 / 0x220 / 0x190 / 0x180 …）**全部**满足
+    /// `(addend − 0x130) % 16 == 0`，而 `(addend − 0x138) % 16` 全部等于 8。
+    ///
+    /// 此前这里返回 0x138，是把从**某份 `il2cpp-class-internals.h`**（版本与本构建不一致）
+    /// 逐字段推导的结果当成了真值（FINDING-080 §3.2 / FINDING-086）。
+    /// </summary>
     public static int GetVtableOffset(float metadataVersion, bool is32Bit) =>
         !is32Bit
-            ? metadataVersion >= 24.2f ? 0x138 : 0x128
+            ? metadataVersion is >= 24f and < 27f
+                ? 0x130
+                : metadataVersion >= 24.2f ? 0x138 : 0x128
             : UnsupportedVtableOffset;
 
     public static readonly List<UsefulOffset> UsefulOffsets =

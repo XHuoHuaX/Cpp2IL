@@ -535,6 +535,8 @@ public static class MetadataResolver
 
     // 诊断：多候选地址解析失败在哪一步。clsy 的 44,017 个 placeholder 里 18,484 是 "Method not found"，
     // 其中 8,714 的地址在 MethodsByAddress 里有几百万个候选（IL2CPP 代码折叠），必须知道它卡在哪。
+    /// <summary>诊断：被 <see cref="ResolveVirtualCalls"/> 成功解析的槽位 addend 直方图（CPP2IL_VT_DIAG=1）。</summary>
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<long, int> VtDiagAddend = new();
     private static long _ambResolved;
     private static long _ambNoReceiver;
     private static long _ambAmbiguous;
@@ -868,6 +870,13 @@ public static class MetadataResolver
                 continue;
 
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
+
+            // 诊断：记录被成功解析的槽位偏移。这一条能**定案** vtable 起点是 0x130 还是 0x138 ——
+            // 因为解析只在「addend − vtableOffset 恰为 16 的整数倍」时发生，两个假设互斥：
+            //   真实起点 0x130 ⇒ 命中的 addend 必为 0x130 + 16k
+            //   真实起点 0x138 ⇒ 命中的 addend 必为 0x138 + 16k
+            if (System.Environment.GetEnvironmentVariable("CPP2IL_VT_DIAG") == "1")
+                VtDiagAddend.AddOrUpdate(target.Addend, 1, (_, v) => v + 1);
 
             instruction.OpCode = OpCode.Call; // same operand layout as IndirectCall, and we've resolved it now
             instruction.SetOperand(0, resolved);
