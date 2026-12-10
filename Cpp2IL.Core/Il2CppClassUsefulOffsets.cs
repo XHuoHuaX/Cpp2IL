@@ -104,11 +104,41 @@ public static class Il2CppClassUsefulOffsets
         // 而实测那两个 0x128 是被 **CheckLess** 比较的（FINDING-085）：
         //   "比较类型自然对齐" 说不通 ⇒ 两个假设都不足以支撑命名。
         //
-        // 结论：**宁可报"未命名"，也不要给一个可能是错的名字**（红线 C5）。
-        // 定案需要 2019.4 的真实头文件或一段原生反汇编。
+        // ★ 已定案（2026-12-10，原生反汇编）：**0x128 是 uint8**。
         //
-        // 注意：下表里 0xE0 的 cctor_finished 与 0x12A 的 interface_offsets_count 是**上游原有条目**，
-        // 它们同样落在这一段不确定区间里，也未经实测验证；保留仅因它们先于本轮工作存在。
+        // `LitJson.JsonData::ToJsonData`（VA 0x2C78C60）的 ARM64 反汇编：
+        //   2C78CA8  ldrb  w10, [x8, #0x128]      ← 1 字节读取，不是 ldrh
+        //   2C78CB0  cmp   w10, w9
+        //   2C78CB4  b.lo                          ← depth 小就跳过
+        //   2C78CB8  ldr   x8, [x8, #0xc8]         ← 0xC8 = typeHierarchy 数组基址
+        //   2C78CBC  add   x8, x8, x9, lsl #3      ← 以 depth 为索引，元素 8 字节
+        //   2C78CC0  ldur  x8, [x8, #-8]           ← typeHierarchy[depth-1]
+        //   2C78CC8  b.eq                          ← 与目标 klass 比较
+        //
+        // ⇒ 这是 `Class::IsAssignableFrom` 的**类型层次快速路径**：
+        //   0x128 = typeHierarchyDepth(uint8)，0xC8 = typeHierarchy(指针数组)。
+        //
+        // 由两个锚点（depth@0x128、vtable@0x130）反推，尾部完全自洽：
+        //   0x128 depth + 0x129 + 0x12A + 0x12B + 0x12C + 0x12D = 0x12E，
+        //   再 2 字节位域到 0x130 = vtable ✓；8 个 ushort 止于 0x128 ⇒ 起于 0x118。
+        new("typeHierarchy", 0xC8, typeof(IntPtr), false),
+        new("method_count", 0x118, typeof(ushort), false),
+        new("property_count", 0x11A, typeof(ushort), false),
+        new("field_count", 0x11C, typeof(ushort), false),
+        new("event_count", 0x11E, typeof(ushort), false),
+        new("nested_type_count", 0x120, typeof(ushort), false),
+        new("vtable_count", 0x122, typeof(ushort), false),
+        new("interfaces_count", 0x124, typeof(ushort), false),
+        new("interface_offsets_count", 0x126, typeof(ushort), false),
+        new("typeHierarchyDepth", 0x128, typeof(byte), false),
+        new("genericRecursionDepth", 0x129, typeof(byte), false),
+        new("rank", 0x12A, typeof(byte), false),
+        new("minimumAlignment", 0x12B, typeof(byte), false),
+        new("naturalAligment", 0x12C, typeof(byte), false),
+        new("packingSize", 0x12D, typeof(byte), false),
+        //
+        // 0xD8..0x117 仍是**未命名**：含 cctor_* / instance_size / flags / token 等，
+        // 两种候选布局在字节数上无法区分，本轮也没有它们的使用证据。不猜。
         new("interfaceOffsets", X86_64_INTERFACE_OFFSETS_OFFSET, typeof(IntPtr), false),
         new("static_fields", 0xB8, typeof(IntPtr), false),
         new("rgctx_data", 0xC0, typeof(IntPtr), false),
