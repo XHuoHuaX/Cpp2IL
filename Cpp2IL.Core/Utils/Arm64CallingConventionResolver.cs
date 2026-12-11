@@ -13,8 +13,24 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
     private static readonly string[] IntegerRegisters = ["X0", "X1", "X2", "X3", "X4", "X5", "X6", "X7"];
     private static readonly string[] FloatRegisters = ["V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7"];
 
+    /// <summary>
+    /// 返回值寄存器。
+    ///
+    /// **HFA 也必须走 V0**：`Vector3`（3 个 float）、`Quaternion`（4 个 float）、`Color`（4 个 float）
+    /// 都是 ARM64 的齐次浮点聚合，按 ABI 在 `V0..Vn` 里返回，而不是 `X0`。
+    ///
+    /// 漏掉这一条的后果是**返回值彻底丢失**：本类只看 `IsFloatingPoint`（`float`/`double`），
+    /// 于是 `Vector3.get_zero()` 被记成"返回 X0"，返回值落到 `v98 @ X0`；
+    /// 而原生代码把结果放在 V0，消费者读的是另一个从未被赋值的局部 `v36 @ V0`，
+    /// 于是 `transform.rotation = (Quaternion)vector` 这类错误成批出现
+    /// （实测 `CS0030` 574 条，全部是结构体之间的非法转换）。
+    ///
+    /// 参数侧的同类问题早就处理了（见下面的 <see cref="AddParameterSlots"/>），返回侧一直漏着。
+    /// </summary>
     public override Register ReturnRegister(MethodAnalysisContext ctx)
-        => new(null, IsFloatingPoint(ctx.ReturnType) ? "V0" : "X0");
+        => new(null, IsFloatingPoint(ctx.ReturnType) || HomogeneousFloatAggregate.Count(ctx.ReturnType) > 0
+            ? "V0"
+            : "X0");
 
     public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx)
         => ReturnsViaHiddenBuffer(ctx) ? new Register(null, "X8") : null;
