@@ -324,6 +324,21 @@ public static class IlGenerator
                 break;
             }
         }
+
+        // 结构体构造函数必须先把 `this` 清零，否则 C# 7.3 报 CS0171
+        // （"必须先完全分配字段 X，然后才能将控件返回给调用方"）。
+        //
+        // 实测 175 条，占全部 C# 错误的 8.6%。原码里编译器会自动插这一步，而 IL2CPP 把它摊平后
+        // 只留下逐字段赋值，于是恢复出来的构造函数"少赋了某个字段"。
+        // 在 IL 里就是 `ldarg_0; initobj T`，等价于 C# 的 `this = default;`（7.3 起合法）。
+        //
+        // 只对**值类型**的实例构造函数生效：类不能 initobj this（那会把基类状态抹掉）。
+        if (context.Name == ".ctor" && !context.IsStatic && context.DeclaringType is { IsValueType: true } structSelf)
+        {
+            body.Instructions.Add(CilOpCodes.Ldarg_0);
+            body.Instructions.Add(CilOpCodes.Initobj, structSelf.ToTypeSignature().ToTypeDefOrRef());
+        }
+
         var fusedConstructors = new Dictionary<Instruction, FusedConstructor>();
         foreach (var candidate in context.ControlFlowGraph!.Instructions)
         {
