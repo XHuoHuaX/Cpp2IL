@@ -267,12 +267,53 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         return ourAssembly;
     }
 
+    /// <summary>
+    /// 输出时给类型用的名字。
+    ///
+    /// C# 源代码**无法声明**含 `&lt;` `&gt;` 的类型名，ILSpy 遇到这类声明会**生成一个 0 字节的空文件**
+    /// （实测产物里就是 `-PrivateImplementationDetails-.cs`，行数 0），于是该类型的所有引用都成了
+    /// `CS0103`。
+    ///
+    /// 最典型的是 Roslyn 生成的 `&lt;PrivateImplementationDetails&gt;` —— 它是字符串 switch 的
+    /// `ComputeStringHash` 宿主。**IL2CPP 与 Cpp2IL 都没有丢它**：产物 DLL 里该 TypeDef 完整存在
+    /// （`ComputeStringHash` 有真实 RVA，Assembly-CSharp 里还带 17 个静态字段），
+    /// 丢的是反编译阶段的**声明**（见 FINDING-103 §2、FINDING-104）。
+    ///
+    /// 这里把它重命名成 ILSpy 在**使用点**上本来就采用的转义形式 `_003C..._003E`，
+    /// 声明与引用因此对得上。该类型是编译器私有产物（用户代码不会引用它），重命名不改语义。
+    /// </summary>
+    private static string TypeNameForOutput(TypeAnalysisContext typeContext)
+        => typeContext.Name == "<PrivateImplementationDetails>"
+            ? "_003CPrivateImplementationDetails_003E"
+            : typeContext.Name;
+
+    /// <summary>
+    /// 输出时给类型用的属性。
+    ///
+    /// `&lt;PrivateImplementationDetails&gt;` 里的 `__StaticArrayInitTypeSize=N` 在 IL 里是 **nested private**，
+    /// 而引用它的静态字段是 **internal**。IL 不检查这种"字段类型比字段更难访问"的组合，
+    /// C# 却会报 **CS0052**（可访问性不一致）—— 实测 16 条。
+    ///
+    /// 把这几个纯数据占位结构体提到 `NestedAssembly`（仍限程序集内），字段的可访问性就不再超出类型。
+    /// 它们只是 `StructLayout(Size = N)` 的尺寸标记，放宽可见性不改变任何布局或语义。
+    /// </summary>
+    private static TypeAttributes AttributesForOutput(TypeAnalysisContext typeContext)
+    {
+        var attributes = (TypeAttributes)typeContext.Attributes;
+
+        if (typeContext.Name.StartsWith("__StaticArrayInitTypeSize", System.StringComparison.Ordinal)
+            && (attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPrivate)
+            attributes = (attributes & ~TypeAttributes.VisibilityMask) | TypeAttributes.NestedAssembly;
+
+        return attributes;
+    }
+
     private static TypeDefinition BuildStubType(TypeAnalysisContext typeContext)
     {
         var typeDef = typeContext.Definition;
 
         //Initialize an empty type definition
-        var ret = new TypeDefinition(typeContext.Namespace, typeContext.Name, (TypeAttributes)typeContext.Attributes);
+        var ret = new TypeDefinition(typeContext.Namespace, TypeNameForOutput(typeContext), AttributesForOutput(typeContext));
 
         //Set up its layout
         if (typeDef != null)
