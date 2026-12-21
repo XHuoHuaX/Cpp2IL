@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -690,6 +690,12 @@ public static class IlGenerator
 
                 ProbeCtorCall(context, targetMethod, instruction);
 
+                // `System.ThrowHelper` 是 BCL 的 **internal** 类型，IL2CPP 把它的调用内联进游戏代码后，
+                // 恢复出来的 C# 直接调用它 —— 而 internal 类型在别的程序集里不可见，报 CS0103（实测 11 条）。
+                // 这些方法**必然抛出**，等价写法是 `throw new XxxException()`（见 FINDING-105）。
+                if (TryEmitBclThrowHelper(targetMethod, method, instructions))
+                    break;
+
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
 
                 // A parameterless constructor call on this very object, from inside its own constructor, is
@@ -1043,6 +1049,49 @@ public static class IlGenerator
         => fusedConstructors.TryGetValue(newobj, out var fused) && fused.Arguments.Length > 0
             ? fused.Arguments[0]
             : null;
+
+    /// <summary>
+    /// 把 BCL 的 `ThrowHelper.ThrowXxx()` 调用改写成等价的 `throw new XxxException()`。
+    ///
+    /// `System.ThrowHelper` 在 mscorlib 里是 **internal static class**（元数据探针确认存在，20 个方法），
+    /// 所以任何跨程序集的调用在 C# 里都不可见 —— 实测 11 条 `CS0103`，全部是
+    /// `ThrowHelper.ThrowArgumentOutOfRangeException()` 这个**无参重载**。
+    ///
+    /// 这些方法体就是 `throw new XxxException();`，必然抛出，所以改写成 `throw` 不改变语义；
+    /// 栈效果也一致（原调用返回 void，净栈变化 0；`newobj` 压入、`throw` 弹出）。
+    ///
+    /// 只处理"能精确映射、且无参"的重载；映射表没有的一律原样保留，不做猜测。
+    /// </summary>
+    private static bool TryEmitBclThrowHelper(MethodAnalysisContext callee, MethodDefinition method,
+        CilInstructionCollection instructions)
+    {
+        if (callee.DeclaringType is not { Namespace: "System", Name: "ThrowHelper" })
+            return false;
+
+        // 只认无参重载：有参版本要先把实参求值并丢弃，那会改变求值顺序与副作用，不能顺手做。
+        if (callee.Parameters.Count != 0)
+            return false;
+
+        var exceptionName = callee.Name switch
+        {
+            "ThrowArgumentOutOfRangeException" => "ArgumentOutOfRangeException",
+            _ => null,
+        };
+
+        if (exceptionName == null || method.DeclaringModule is not { } module)
+            return false;
+
+        // 不能用 `CorLibTypeFactory.FromName`：它只认一组内建标量类型，异常类型会返回 null，
+        // 于是到这里静默放弃（第一版就是这么失效的，见 FINDING-105）。直接建 TypeReference。
+        var exceptionType = new TypeReference(module, module, "System", exceptionName);
+
+        instructions.Add(CilOpCodes.Newobj,
+            new MemberReference(exceptionType, ".ctor",
+                MethodSignature.CreateInstance(module.CorLibTypeFactory.Void)));
+        instructions.Add(CilOpCodes.Throw);
+
+        return true;
+    }
 
     /// <summary>The type a <c>Newobj</c> allocates, when the operand names one.</summary>
     private static TypeAnalysisContext? AllocatedType(Instruction newobj) =>
