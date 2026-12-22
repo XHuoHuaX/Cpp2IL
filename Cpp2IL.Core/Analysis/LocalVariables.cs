@@ -415,6 +415,11 @@ public static class LocalVariables
         if (System.Environment.GetEnvironmentVariable("CPP2IL_ADD_PROBE") is { Length: > 0 } probeFilter)
             ProbeAddOffsets(method, probeFilter);
 
+        // 普查：统计每个**仍未定型**的局部，被它的消费点要求成什么类型。
+        // 只诊断，**不改任何类型**。见 FINDING-108。
+        if (CensusEnabled)
+            CensusConsumerRequirements(method);
+
         if (!_layoutChecked && System.Environment.GetEnvironmentVariable("CPP2IL_LAYOUT_CHECK") == "1")
         {
             _layoutChecked = true;
@@ -431,6 +436,165 @@ public static class LocalVariables
 
     private static bool _layoutChecked;
     private static bool _fieldTypesProbed;
+
+    private static readonly bool CensusEnabled = System.Environment.GetEnvironmentVariable("CPP2IL_CENSUS") == "1";
+
+    /// <summary>
+    /// 消费点普查：对每个**类型仍未知**的局部，收集"它被要求成什么类型"。
+    ///
+    /// 目的：`FINDING-107` 实测"只按一个消费者定型"会让 C# 错误从 1,844 涨到 2,169
+    /// （修 91 处、坏 313 处），因为同一局部在不同位置被要求成不同甚至互斥的类型。
+    /// 所以在动定型逻辑之前，先数清楚三类各有几个：
+    ///
+    ///   ① 唯一要求  → 可以安全定型
+    ///   ② 要求冲突  → **必须保持未知**（这正是上次失败的那一类）
+    ///   ③ 没有任何要求 → 推不出来，保持诊断
+    ///
+    /// 只读诊断：除了输出一行 CSV，不改任何状态。
+    /// </summary>
+    private static void CensusConsumerRequirements(MethodAnalysisContext method)
+    {
+        var requirements = new Dictionary<LocalVariable, List<TypeAnalysisContext>>();
+
+        void Require(IOperand? operand, TypeAnalysisContext? type)
+        {
+            if (type == null)
+                return;
+
+            var local = operand switch
+            {
+                LocalVariable direct => direct,
+                AddressOf { Target: LocalVariable addressed } => addressed,
+                _ => null,
+            };
+
+            if (local == null)
+                return;
+
+            // byref 消费点要求的是"元素类型"——局部本身持有的是元素值。
+            if (type is ByRefTypeAnalysisContext { ElementType: { } element })
+                type = element;
+
+            if (!requirements.TryGetValue(local, out var list))
+                requirements[local] = list = [];
+
+            list.Add(type);
+        }
+
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.IsCall
+                && instruction.Operands.Count > 0
+                && instruction.Operands[0] is MethodAnalysisContext callee)
+            {
+                // 消费点 3：作为 call 的返回接收者
+                if (instruction.OpCode == OpCode.Call && instruction.Destination is LocalVariable destination)
+                    Require(destination,
+                        callee.Name is ".ctor" or ".cctor" ? callee.DeclaringType : callee.ReturnType);
+
+                var thisIndex = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+
+                // 消费点 2a：作为 call 的接收者
+                if (!callee.IsStatic && instruction.Operands.Count > thisIndex)
+                    Require(instruction.Operands[thisIndex], callee.DeclaringType);
+
+                // 消费点 2b：作为 call 的实参 i
+                var offset = callee.IsStatic ? 1 : 2;
+                if (instruction.OpCode == OpCode.Call)
+                    offset += 1;
+
+                for (var i = offset; i < instruction.Operands.Count; i++)
+                {
+                    var parameterIndex = i - offset;
+                    if (parameterIndex >= callee.Parameters.Count)
+                        continue;
+
+                    Require(instruction.Operands[i], callee.Parameters[parameterIndex].ParameterType);
+                }
+            }
+
+            // 消费点 5：作为 ret
+            if (instruction.OpCode == OpCode.Return && instruction.Operands.Count > 0)
+                Require(instruction.Operands[0], method.ReturnType);
+
+            // 消费点 1：作为 ldfld/stfld 的基址 —— 要求"有该字段的宿主类型"。
+            foreach (var operand in instruction.Operands)
+            {
+                if (operand is FieldReference field)
+                    Require(field.Local, field.Field.DeclaringType);
+
+                // 消费点 4：作为数组访问的数组/索引。
+                if (operand is ArrayAccess arrayAccess)
+                {
+                    Require(arrayAccess.Array, arrayAccess.Array.Type);
+                    Require(arrayAccess.Index, method.AppContext.SystemTypes.SystemInt32Type);
+                }
+            }
+        }
+
+        int unique = 0, conflict = 0, none = 0, typed = 0, singleUseUnique = 0;
+
+        // 出现次数：一个局部在**所有**指令里被提到多少次。
+        // 只被消费一次、且那次只要求一种类型的局部，定型是**可证安全**的
+        // —— FINDING-107 的失败全部来自"别处还有别的用途"，而这里排除了那种情况。
+        var occurrences = new Dictionary<LocalVariable, int>();
+        void Count(IOperand? operand)
+        {
+            switch (operand)
+            {
+                case LocalVariable local:
+                    occurrences[local] = occurrences.GetValueOrDefault(local) + 1;
+                    break;
+                case AddressOf { Target: LocalVariable addressed }:
+                    occurrences[addressed] = occurrences.GetValueOrDefault(addressed) + 1;
+                    break;
+                case FieldReference field:
+                    Count(field.Local);
+                    break;
+                case ArrayAccess arrayAccess:
+                    Count(arrayAccess.Array);
+                    Count(arrayAccess.Index);
+                    break;
+                case MemoryOperand memory:
+                    Count(memory.Base);
+                    Count(memory.Index);
+                    break;
+            }
+        }
+
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+            foreach (var operand in instruction.Operands)
+                Count(operand);
+
+        foreach (var local in method.Locals)
+        {
+            if (local.Type != null)
+            {
+                typed++;
+                continue;
+            }
+
+            if (!requirements.TryGetValue(local, out var list) || list.Count == 0)
+            {
+                none++;
+                continue;
+            }
+
+            if (list.Select(t => t.FullName).Distinct().Count() == 1)
+            {
+                unique++;
+                if (occurrences.GetValueOrDefault(local) <= 1)
+                    singleUseUnique++;
+            }
+            else
+            {
+                conflict++;
+            }
+        }
+
+        // 每方法一行，后处理汇总。
+        System.Console.WriteLine($"[census]\t{unique}\t{conflict}\t{none}\t{typed}\t{singleUseUnique}");
+    }
 
     // A type-metadata global load (Move local, typeof(T)) puts the runtime class pointer for T into
     // the local - an Il2CppClass*, not an instance of T. That is known exactly from the instruction,
