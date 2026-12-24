@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
@@ -34,6 +34,108 @@ namespace Cpp2IL.Core.OutputFormats;
 public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputFormatIlRecovery
 {
     private const string NoteIssueMethodName = "NoteDecompilerIssue";
+
+    private int _demotedByList;
+
+    /// <summary>
+    /// 外部降级清单（`CPP2IL_DEMOTE_LIST` 指向的文件）。null 表示没有清单，一切照旧。
+    /// 懒加载一次，之后按 `类型简单名` 或 `完整类型名::方法名` 匹配。
+    /// </summary>
+    private static readonly Lazy<(HashSet<string> Types, HashSet<string> Methods)> DemoteList = new(() =>
+    {
+        var types = new HashSet<string>(StringComparer.Ordinal);
+        var methods = new HashSet<string>(StringComparer.Ordinal);
+
+        var path = Environment.GetEnvironmentVariable("CPP2IL_DEMOTE_LIST");
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return (types, methods);
+
+        foreach (var raw in File.ReadAllLines(path))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+                continue;
+
+            var separator = line.IndexOf("::", StringComparison.Ordinal);
+            if (separator < 0)
+            {
+                // 类型级：既按完整名存，也按简单名存，因为反编译文件名用的是简单名。
+                types.Add(line);
+                var lastDot = line.LastIndexOf('.');
+                if (lastDot >= 0 && lastDot + 1 < line.Length)
+                    types.Add(line[(lastDot + 1)..]);
+            }
+            else
+                methods.Add(line);
+        }
+
+        Logger.InfoNewline($"[IlRecoverySafe] demote list: {types.Count} type key(s), {methods.Count} method key(s) from {path}", "IlRecoverySafe");
+        return (types, methods);
+    });
+
+    private static bool DemoteListMatches(MethodAnalysisContext method)
+    {
+        var (types, methods) = DemoteList.Value;
+        if (types.Count == 0 && methods.Count == 0)
+            return false;
+
+        var declaringType = method.DeclaringType;
+        var rawFullName = declaringType?.FullName;
+        if (rawFullName == null)
+            return false;
+
+        // 泛型实例的名字带 `<T, U>`，清单里写的是定义名，所以两种形式都试。
+        var typeFullName = StripGenericArguments(rawFullName);
+
+        if (methods.Contains($"{rawFullName}::{method.Name}") || methods.Contains($"{typeFullName}::{method.Name}"))
+            return true;
+
+        // 精确匹配
+        if (types.Contains(typeFullName))
+            return true;
+
+        // 按**段**匹配：清单里存的是简单名，而完整名可能是
+        // `Battle.BattleUIConfig.CardViewOperationDelay` 这种（命名空间 + 嵌套类型）。
+        // 只要任一段命中就降级 —— 降级清单本来就是"宁可多降"的工具，
+        // 而精确匹配会漏掉嵌套类型，导致它们的方法照样产出编译错误。见 FINDING-110。
+        foreach (var segment in typeFullName.Split(NestedSeparators, StringSplitOptions.RemoveEmptyEntries))
+            if (types.Contains(segment))
+                return true;
+
+        return false;
+    }
+
+    private static readonly char[] NestedSeparators = ['/', '.', '+'];
+
+    /// <summary>
+    /// 去掉元数据里的泛型痕迹，得到清单里用的定义名：
+    /// `<c>Ns.Pair`2&lt;TKey, TValue&gt;</c> → <c>Ns.Pair</c>。
+    /// 两处都要处理 —— `&lt;...&gt;` 是实例形式，`` `2 `` 是定义形式的 arity 后缀。
+    /// </summary>
+    private static string StripGenericArguments(string name)
+    {
+        var builder = new System.Text.StringBuilder(name.Length);
+        var depth = 0;
+        for (var i = 0; i < name.Length; i++)
+        {
+            var c = name[i];
+            if (c == '<') { depth++; continue; }
+            if (c == '>') { depth--; continue; }
+            if (depth > 0) continue;
+
+            // 跳过 `` ` `` 与紧随的数字
+            if (c == '`')
+            {
+                while (i + 1 < name.Length && char.IsDigit(name[i + 1]))
+                    i++;
+                continue;
+            }
+
+            builder.Append(c);
+        }
+
+        return builder.ToString();
+    }
 
     public override string OutputFormatId => "dll_il_recovery_safe";
     public override string OutputFormatName => "DLL files with safe IL Recovery (methods with placeholders are stubbed)";
@@ -555,6 +657,26 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
             }
 
                 body.InitializeLocals = true;
+
+            // 外部降级清单：把"修不动"的方法直接换成响亮桩，让它不再产生 C# 编译错误。
+            //
+            // 这是"编译错误归零"的机制（DECISION-2026-12-23 / 外部复核 §1.1）：
+            // 有编译错误的方法本来就进不了 Play 模式（Unity 要求全部程序集 0 错误），
+            // 所以把它降级成"能编译、被调用时响亮抛出"的桩**没有损失任何东西**，
+            // 反而让工程进入可运行状态。修得动的照常修，修不动的降级。
+            //
+            // 清单格式（UTF-8，每行一项，# 开头为注释）：
+            //   TypeSimpleName            降级该类型的所有方法
+            //   Namespace.Type::Method    只降级该方法
+            if (DemoteListMatches(methodContext))
+            {
+                SuccessfulMethodCount--;
+                FillMethodBodyWithStub(methodDefinition);
+                MarkStubInitLocals(methodDefinition);
+                Interlocked.Increment(ref _demotedByList);
+                _methods.Add($"{assemblyName}\t0x{methodDefinition.MetadataToken.ToUInt32():X8}\t{methodContext.FullName}\tdemoted-by-list");
+                return;
+            }
 
             var (reason, detail) = FindIssue(body, out var issueCount);
 
@@ -1331,7 +1453,7 @@ public class AsmResolverDllOutputFormatIlRecoverySafe : AsmResolverDllOutputForm
         var issues = _issues.Count;
         Logger.InfoNewline(
             $"[IlRecoverySafe] game methods: clean={_clean}, placeholder={stubPlaceholder}, exception={_exception} " +
-            $"(issues={issues}); invalid_demoted={_invalidDemoted}; engine/skipped={_skipped}; TotalCounted={TotalMethodCount}, Successful={SuccessfulMethodCount}",
+            $"(issues={issues}); invalid_demoted={_invalidDemoted}; demoted_by_list={_demotedByList}; engine/skipped={_skipped}; TotalCounted={TotalMethodCount}, Successful={SuccessfulMethodCount}",
             "IlRecoverySafe");
 
         var root = Environment.CurrentDirectory;
